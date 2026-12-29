@@ -51,6 +51,20 @@ def _synthetic_demo_text() -> str:
     )
 
 
+class _DemoWindowDelegate(AppKit.NSObject):
+    """Automatically stops the Demo-bound overlay cleanly when the user closes the Demo window."""
+
+    def initWithPanel_(self, panel):
+        self = objc.super(_DemoWindowDelegate, self).init()
+        if self is None:
+            return None
+        self._panel = panel
+        return self
+
+    def windowWillClose_(self, _notification):
+        self._panel.on_demo_window_closed()
+
+
 class _PanelActionTarget(AppKit.NSObject):
     """Receives native AppKit button & control events from AirlockControlPanel."""
 
@@ -155,7 +169,9 @@ class AirlockControlPanel:
     def __init__(self, app_delegate: Any) -> None:
         self.app_delegate = app_delegate
         self._target = _PanelActionTarget.alloc().initWithPanel_(self)
+        self._demo_delegate = _DemoWindowDelegate.alloc().initWithPanel_(self)
         self._demo_window: AppKit.NSWindow | None = None
+        self._in_demo_mode: bool = False
 
         w, h = 420.0, 560.0
         screen = AppKit.NSScreen.mainScreen() or AppKit.NSScreen.screens()[0]
@@ -205,12 +221,12 @@ class AirlockControlPanel:
 
         # 3-line Quick Start Guide so usage is immediately obvious
         guide = (
-            "Quick Start:\n"
-            "• Click [1-Click Live Demo] below to watch instant word-level masking.\n"
-            "• Or click [Protect Full Screen] / [Drag Region] before sharing Zoom.\n"
-            "• Press ⌘⇧X anytime for instant Emergency Blackout (⌘⇧P to pause)."
+            "Masks paint directly on your screen (Zoom / Meet / AI agents see masks automatically — no OBS needed):\n"
+            "• Click [1-Click Live Demo] to test live masking instantly.\n"
+            "• Click [Protect Full Screen] / [Drag Region] for other apps (requires Screen Recording permission).\n"
+            "• Press ⌘⇧X anytime for instant Emergency Blackout."
         )
-        guide_lbl = _make_label(guide, NSMakeRect(22, h - 182, 376, 58), size=11.0, color=cyan)
+        guide_lbl = _make_label(guide, NSMakeRect(22, h - 186, 376, 62), size=10.5, color=cyan)
         guide_lbl.setLineBreakMode_(AppKit.NSLineBreakByWordWrapping)
         content.addSubview_(guide_lbl)
 
@@ -399,6 +415,7 @@ class AirlockControlPanel:
             )
             win.setTitle_("Airlock — Live Demo Window (100% Synthetic Data)")
             win.setReleasedWhenClosed_(False)
+            win.setDelegate_(self._demo_delegate)
 
             scroll = AppKit.NSScrollView.alloc().initWithFrame_(NSMakeRect(0, 0, demo_w, demo_h))
             scroll.setHasVerticalScroller_(True)
@@ -409,14 +426,23 @@ class AirlockControlPanel:
             tv.setBackgroundColor_(
                 AppKit.NSColor.colorWithCalibratedRed_green_blue_alpha_(0.06, 0.08, 0.13, 1.0)
             )
-            tv.setTextColor_(
-                AppKit.NSColor.colorWithCalibratedRed_green_blue_alpha_(0.90, 0.94, 0.98, 1.0)
+            pstyle = AppKit.NSMutableParagraphStyle.alloc().init()
+            pstyle.setLineSpacing_(7.0)
+            attrs = {
+                AppKit.NSFontAttributeName: AppKit.NSFont.monospacedSystemFontOfSize_weight_(
+                    14.5, AppKit.NSFontWeightRegular
+                ),
+                AppKit.NSForegroundColorAttributeName: AppKit.NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                    0.90, 0.94, 0.98, 1.0
+                ),
+                AppKit.NSParagraphStyleAttributeName: pstyle,
+            }
+            attr_str = AppKit.NSAttributedString.alloc().initWithString_attributes_(
+                _synthetic_demo_text(), attrs
             )
-            tv.setFont_(
-                AppKit.NSFont.monospacedSystemFontOfSize_weight_(15.0, AppKit.NSFontWeightRegular)
-            )
-            tv.setTextContainerInset_(AppKit.NSMakeSize(20, 18))
-            tv.setString_(_synthetic_demo_text())
+            tv.textStorage().setAttributedString_(attr_str)
+            tv.setTypingAttributes_(attrs)
+            tv.setTextContainerInset_(AppKit.NSMakeSize(22, 20))
 
             scroll.setDocumentView_(tv)
             win.setContentView_(scroll)
@@ -424,6 +450,7 @@ class AirlockControlPanel:
         else:
             self._demo_window.setFrame_display_(NSMakeRect(demo_x, demo_y, demo_w, demo_h), True)
 
+        self._in_demo_mode = True
         self._demo_window.makeKeyAndOrderFront_(None)
 
         # Keep Control Panel parked neatly on the right side so it never covers the Demo Window
@@ -443,5 +470,19 @@ class AirlockControlPanel:
         self.app_delegate._controller.curtain_top_inset = 0.0
         self.app_delegate._controller.set_region(demo_quartz)
         self.app_delegate._controller.set_active(True)
+        self.app_delegate._refresh_status_icon()
+        self.refresh()
+
+    def on_demo_window_closed(self) -> None:
+        """Stop the Demo-pinned overlay cleanly when the user closes the Demo window."""
+        if not self._in_demo_mode:
+            return
+        self._in_demo_mode = False
+        self.app_delegate._controller.set_active(False)
+        displays = get_mac_displays()
+        if displays:
+            self.app_delegate._tracking_display_id = displays[0].display_id
+            self.app_delegate._controller.set_region(displays[0].quartz_frame)
+            self.app_delegate._sync_curtain_inset()
         self.app_delegate._refresh_status_icon()
         self.refresh()

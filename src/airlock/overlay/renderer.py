@@ -236,22 +236,22 @@ class OverlayView(AppKit.NSView):
             _ns_color((0.03, 0.04, 0.06), 1.0).setFill()
             path.fill()
         else:
-            # Default FROSTED: opaque slate pill with crisp accent border & subtle hatch sheen
-            _ns_color((0.06, 0.09, 0.14), 0.985).setFill()
+            # Default FROSTED: 100% opaque slate pill (zero ghosting bleed-through!) with crisp accent strip
+            _ns_color((0.06, 0.09, 0.15), 1.0).setFill()
             path.fill()
 
             # Left accent bar
-            bar_w = min(3.0, r.width * 0.25)
+            bar_w = min(3.5, r.width * 0.25)
             bar_rect = NSMakeRect(r.x, r.y, bar_w, r.height)
             AppKit.NSGraphicsContext.saveGraphicsState()
             path.addClip()
-            _ns_color(accent, 0.95).setFill()
+            _ns_color(accent, 1.0).setFill()
             AppKit.NSRectFill(bar_rect)
             AppKit.NSGraphicsContext.restoreGraphicsState()
 
-        # Subtle outline
-        _ns_color(accent, 0.72).setStroke()
-        path.setLineWidth_(1.0)
+        # Crisp outline
+        _ns_color(accent, 0.90).setStroke()
+        path.setLineWidth_(1.2)
         path.stroke()
 
         # Micro badge inside or above box when space allows
@@ -346,9 +346,19 @@ class OverlayView(AppKit.NSView):
         if state.shield_reason == ShieldReason.NONE:
             if len(state.boxes) > 0:
                 detail = f"{len(state.boxes)} masked"
+            elif tel.line_count == 0:
+                from airlock.capture.quartz_capture import has_screen_recording_permission
+
+                if not has_screen_recording_permission():
+                    dot_rgb = (0.98, 0.72, 0.24)
+                    label = "  ⚠ Enable Screen Recording for Airlock in System Settings, then restart"
+                    detail = None
+                else:
+                    detail = "watching 0 lines · 0 secrets"
             else:
                 detail = f"watching {tel.line_count} lines · 0 secrets"
-            label = f"  AIRLOCK ON · {detail} · {tel.ocr_ms:.0f}ms · local"
+            if detail is not None:
+                label = f"  AIRLOCK ON · {detail} · {tel.ocr_ms:.0f}ms · local"
         else:
             label = (
                 f"  {status_txt} · {len(state.boxes)} masked · "
