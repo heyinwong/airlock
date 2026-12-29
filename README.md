@@ -4,7 +4,16 @@
 
 Airlock protects API keys, JWTs, database credentials, credit cards, and personal identifiers **locally on Apple Silicon before a single pixel leaves your machine**. No OBS virtual cameras, no cloud OCR, no plaintext secret logs — just a lightweight native macOS Menu Bar app with a click-through compositor shield.
 
+![Airlock Real-Time Pre-Egress Privacy Demo](docs/images/airlock_demo.gif)
+
+<sub>*Every redaction box in the demo above is computed live by Airlock's Apple Vision OCR + span-level privacy engine (100% synthetic data). Full-line vs span-level detail below:*</sub>
+
+<details>
+<summary>Compare Traditional Full-Line Redaction vs Airlock Span Precision</summary>
+
 ![Full-Line Redaction vs Airlock Span Precision](docs/images/airlock_span_vs_line_comparison.png)
+
+</details>
 
 ---
 
