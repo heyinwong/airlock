@@ -214,8 +214,6 @@ class ShieldController:
     def _frontmost_bundle_id(self) -> str | None:
         if self._frontmost_app_provider is not None:
             return self._frontmost_app_provider()
-        if not self.ignored_bundle_ids:
-            return None
         try:
             import AppKit
 
@@ -223,6 +221,25 @@ class ShieldController:
             return str(app.bundleIdentifier()) if app and app.bundleIdentifier() else None
         except Exception:
             return None
+
+    def _should_suppress_unpermitted_ghosting(self) -> bool:
+        """Return True when Airlock lacks Screen Recording permission and another app is in front."""
+        # Skip when using a mock/fake capture backend in unit tests
+        if self.capture.name not in {"quartz_below_window", "screencapturekit"}:
+            return False
+        from airlock.capture.quartz_capture import has_screen_recording_permission
+
+        if has_screen_recording_permission():
+            return False
+        try:
+            import AppKit
+
+            own_bid = str(AppKit.NSRunningApplication.currentApplication().bundleIdentifier() or "")
+            front_bid = self._frontmost_bundle_id() or ""
+            # Only allow scanning our own Demo window while Airlock itself is active in front
+            return bool(own_bid and front_bid and front_bid != own_bid)
+        except Exception:
+            return False
 
     def _paint_panic_immediately(self) -> None:
         self._telemetry.shield_reason = ShieldReason.PANIC
@@ -324,6 +341,31 @@ class ShieldController:
             )
             return self._telemetry
 
+        # CRITICAL macOS TCC GUARD:
+        # Without Screen Recording permission, CGWindowListCreateImage silently omits all other
+        # apps (Chrome, VS Code, Zoom) and sees straight through them to Airlock's own Demo window
+        # behind them, which would ghost Demo masks on top of Chrome! Detect that and suppress
+        # stale self-window masks whenever another app is frontmost without Screen Recording access.
+        if self._should_suppress_unpermitted_ghosting():
+            self.privacy.clear_temporal_cache()
+            with self._results_lock:
+                self._ocr_result["boxes"] = []
+            self._telemetry.shield_reason = ShieldReason.NONE
+            self._telemetry.active_box_count = 0
+            self._telemetry.line_count = 0
+            self.overlay.update_state(
+                OverlayState(
+                    boxes=[],
+                    style=self.style,
+                    shield_reason=ShieldReason.NONE,
+                    show_badges=self.show_badges,
+                    show_hud=self.show_hud,
+                    telemetry=self._telemetry,
+                    top_inset=self.curtain_top_inset,
+                )
+            )
+            return self._telemetry
+
         t_cap = time.perf_counter()
         frame = self.capture.grab(
             self.overlay.quartz_rect,
@@ -346,9 +388,14 @@ class ShieldController:
             motion_score = motion.overall_mean
             self._prev_thumb = thumb
 
-            if self.motion_shield_enabled and motion.is_scene_transition:
-                self._last_motion_frame_id = self._frame_id
-                self._motion_shield_until = now + self.motion_hold_seconds
+            if motion.is_scene_transition:
+                # Immediately drop old window's masks on scene/window switches (prevents 0.8s ghosting!)
+                self.privacy.clear_temporal_cache()
+                with self._results_lock:
+                    self._ocr_result["boxes"] = []
+                if self.motion_shield_enabled:
+                    self._last_motion_frame_id = self._frame_id
+                    self._motion_shield_until = now + self.motion_hold_seconds
 
             # Adaptive OCR submission: scan immediately on any scene OR local-cell change,
             # otherwise throttle to heartbeat interval when screen is completely static.
