@@ -5,9 +5,6 @@ from __future__ import annotations
 from typing import Any
 
 import numpy as np
-import objc
-import Quartz
-import Vision
 from PIL import Image
 
 from airlock.coords import vision_norm_to_local_top_left
@@ -21,6 +18,7 @@ def pil_to_cgimage(pil_image: Image.Image) -> Any:
     Uses ``NSData`` + ``CGDataProviderCreateWithCFData`` so CoreFoundation owns the pixel
     buffer safely even when the CGImageRef is passed to background OCR threads.
     """
+    import Quartz
     from Foundation import NSData
 
     rgba = pil_image.convert("RGBA")
@@ -89,6 +87,10 @@ class AppleVisionOCR:
         """
         if cg_image is None:
             return []
+
+        import objc
+        import Quartz
+        import Vision
 
         px_w = float(Quartz.CGImageGetWidth(cg_image))
         px_h = float(Quartz.CGImageGetHeight(cg_image))

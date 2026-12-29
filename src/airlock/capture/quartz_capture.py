@@ -12,8 +12,6 @@ from __future__ import annotations
 
 import time
 
-import Quartz
-
 from airlock.capture.base import CapturedFrame
 from airlock.types import Rect
 
@@ -21,6 +19,8 @@ from airlock.types import Rect
 def has_screen_recording_permission() -> bool:
     """Return True if the current process holds macOS Screen Recording permission."""
     try:
+        import Quartz
+
         return bool(Quartz.CGPreflightScreenCaptureAccess())
     except Exception:
         return False
@@ -29,6 +29,8 @@ def has_screen_recording_permission() -> bool:
 def request_screen_recording_permission() -> bool:
     """Trigger the macOS Screen Recording consent prompt if not already granted."""
     try:
+        import Quartz
+
         return bool(Quartz.CGRequestScreenCaptureAccess())
     except Exception:
         return False
@@ -45,6 +47,8 @@ class QuartzBelowWindowCapture:
     def grab(self, quartz_rect: Rect, exclude_window_id: int | None = None) -> CapturedFrame | None:
         if quartz_rect.width <= 0 or quartz_rect.height <= 0:
             return None
+
+        import Quartz
 
         cg_rect = Quartz.CGRectMake(
             float(quartz_rect.x),
