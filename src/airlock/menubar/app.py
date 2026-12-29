@@ -15,6 +15,7 @@ from airlock.capture.quartz_capture import (
 )
 from airlock.coords import get_mac_displays
 from airlock.input.hotkey import CarbonHotkeyManager, MOD_CMD, MOD_SHIFT
+from airlock.menubar.control_panel import AirlockControlPanel
 from airlock.menubar.roi_selector import NativeROISelector
 from airlock.overlay.window import ClickThroughOverlayWindow
 from airlock.pipeline.controller import ShieldController
@@ -79,9 +80,16 @@ class AirlockMenuBarApp(AppKit.NSObject):
         self._toggle_item = None
         self._panic_item = None
         self._last_icon_state = None
+        self._control_panel: AirlockControlPanel | None = None
+        self._tick_counter: int = 0
         self._tracking_display_id: int | None = self._detect_current_display_id()
         self._sync_curtain_inset()
         return self
+
+    @objc.python_method
+    def _save_current_settings(self) -> None:
+        self._privacy.settings["ignored_bundle_ids"] = sorted(self._controller.ignored_bundle_ids)
+        save_settings(self._privacy.settings, self._settings_path)
 
     @objc.python_method
     def _detect_current_display_id(self) -> int | None:
@@ -129,27 +137,23 @@ class AirlockMenuBarApp(AppKit.NSObject):
             self._controller.set_active(True)
         self._refresh_status_icon()
 
-        # First-run onboarding when launched as a standalone .app without Screen Recording permission
+        # Always show the sleek native Control Panel on desktop launch so the user gets
+        # immediate visual confirmation even on notched MacBook Menu Bars.
+        if self._options.get("show_control_panel", True):
+            self._ensure_control_panel().show()
+
         if self._options.get("prompt_permissions_on_launch", False) and not has_screen_recording_permission():
             request_screen_recording_permission()
-            alert = AppKit.NSAlert.alloc().init()
-            alert.setMessageText_("Welcome to Airlock")
-            alert.setInformativeText_(
-                "Airlock is now running in your top macOS Menu Bar (shield icon).\n\n"
-                "To mask sensitive text before screen sharing or AI agents see it:\n"
-                "1. Enable Screen Recording for Airlock in System Settings → Privacy & Security.\n"
-                "2. Press ⌘⇧P (or click the Menu Bar icon) to start shielding.\n"
-                "3. Press ⌘⇧X anytime for an instant Emergency Privacy Curtain."
-            )
-            alert.addButtonWithTitle_("Open System Settings")
-            alert.addButtonWithTitle_("Later")
-            if alert.runModal() == AppKit.NSAlertFirstButtonReturn:
-                subprocess.Popen(
-                    [
-                        "open",
-                        "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
-                    ]
-                )
+
+    def applicationShouldHandleReopen_hasVisibleWindows_(self, _app, _has_visible):
+        self._ensure_control_panel().show()
+        return True
+
+    @objc.python_method
+    def _ensure_control_panel(self) -> AirlockControlPanel:
+        if self._control_panel is None:
+            self._control_panel = AirlockControlPanel(self)
+        return self._control_panel
 
     def onScreenParametersChanged_(self, _notification):
         """Auto-realign full-screen overlay when external monitors are plugged/unplugged or scaled."""
@@ -232,6 +236,9 @@ class AirlockMenuBarApp(AppKit.NSObject):
     def onTickTimer_(self, _timer):
         self._controller.tick_ui()
         self._refresh_status_icon()
+        self._tick_counter += 1
+        if self._control_panel is not None and self._control_panel.window.isVisible() and self._tick_counter % 8 == 0:
+            self._control_panel.refresh()
 
     def menuWillOpen_(self, _menu):
         self._rebuild_menu()
@@ -279,6 +286,7 @@ class AirlockMenuBarApp(AppKit.NSObject):
         menu.addItem_(AppKit.NSMenuItem.separatorItem())
 
         # Primary Controls
+        self._add_item(menu, "Open Control Panel…", action="onShowControlPanel:")
         toggle_title = "Pause Shield (⌘⇧P)" if self._controller.active else "Start Shield (⌘⇧P)"
         self._add_item(menu, toggle_title, action="onToggleActive:")
         panic_title = (
@@ -436,13 +444,20 @@ class AirlockMenuBarApp(AppKit.NSObject):
         self._add_item(menu, "Quit Airlock", action="onQuit:", key="q")
 
     # ---- Menu Actions ----
+    def onShowControlPanel_(self, _sender):
+        self._ensure_control_panel().show()
+
     def onToggleActive_(self, _sender):
         self._controller.toggle_active()
         self._refresh_status_icon()
+        if self._control_panel is not None:
+            self._control_panel.refresh()
 
     def onTogglePanic_(self, _sender):
         self._controller.toggle_panic()
         self._refresh_status_icon()
+        if self._control_panel is not None:
+            self._control_panel.refresh()
 
     def onSelectDisplay_(self, sender):
         rect = sender.representedObject()
@@ -552,9 +567,14 @@ class AirlockMenuBarApp(AppKit.NSObject):
 
 
 def run_menubar_app(**options) -> None:
-    """Launch the Airlock native macOS Menu Bar application."""
+    """Launch the Airlock native macOS app (Control Panel + Menu Bar)."""
     app = AppKit.NSApplication.sharedApplication()
-    app.setActivationPolicy_(AppKit.NSApplicationActivationPolicyAccessory)
+    policy = (
+        AppKit.NSApplicationActivationPolicyRegular
+        if options.get("show_in_dock", True)
+        else AppKit.NSApplicationActivationPolicyAccessory
+    )
+    app.setActivationPolicy_(policy)
     delegate = AirlockMenuBarApp.alloc().initWithOptions_(options)
     app.setDelegate_(delegate)
     app.run()

@@ -37,6 +37,8 @@ if __name__ == "__main__":
         profile="developer",
         style="frosted",
         precision="span",
+        show_control_panel=True,
+        show_in_dock=True,
         prompt_permissions_on_launch=True,
     )
 

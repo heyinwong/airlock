@@ -77,7 +77,7 @@ def patch_info_plist(app_path: Path) -> None:
             "CFBundleIdentifier": "dev.heyinwong.airlock",
             "CFBundleVersion": __version__,
             "CFBundleShortVersionString": __version__,
-            "LSUIElement": True,  # Menu Bar app — no Dock clutter
+            "LSUIElement": False,  # Shows in Dock + Menu Bar + opens Control Panel on click
             "LSMinimumSystemVersion": "13.0",
             "NSHighResolutionCapable": True,
             "NSScreenCaptureUsageDescription": (
