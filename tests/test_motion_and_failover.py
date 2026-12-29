@@ -9,8 +9,23 @@ import pytest
 from PIL import Image
 
 from airlock.capture.adaptive import AdaptiveMacCapture
-from airlock.capture.base import CapturedFrame, analyze_spatial_motion
+from airlock.capture.base import CapturedFrame, analyze_spatial_motion, compute_boxes_motion_score
 from airlock.types import Rect, ShieldReason
+
+
+def test_compute_boxes_motion_score_catches_small_window_drag_under_active_mask():
+    base = np.full((90, 160), 240, dtype=np.uint8)
+    moved = base.copy()
+    # Small window shifted slightly ONLY under an active mask box at top-left
+    moved[18:28, 20:55] = 40
+    mask_boxes = [Rect(x=200, y=180, width=300, height=40)]
+    score_under_mask = compute_boxes_motion_score(base, moved, mask_boxes, 1600.0, 900.0)
+    assert score_under_mask > 20.0
+
+    # Movement in an unrelated corner far from the mask box produces zero box motion
+    other_boxes = [Rect(x=1100, y=650, width=250, height=40)]
+    score_away = compute_boxes_motion_score(base, moved, other_boxes, 1600.0, 900.0)
+    assert score_away == 0.0
 
 
 def test_spatial_motion_grid_ignores_corner_video_but_catches_scene_scroll():

@@ -134,6 +134,8 @@ class _PanelActionTarget(AppKit.NSObject):
     def onToggleScrollCurtain_(self, sender):
         enabled = bool(sender.state() == AppKit.NSControlStateValueOn)
         self._panel.app_delegate._controller.motion_shield_enabled = enabled
+        self._panel.app_delegate._privacy.settings["motion_shield_enabled"] = enabled
+        self._panel.app_delegate._save_current_settings()
         self._panel.refresh()
 
     def onPermissionBtn_(self, _sender):
@@ -311,10 +313,10 @@ class AirlockControlPanel:
         self._nlp_chk.setAction_("onToggleNLP:")
         content.addSubview_(self._nlp_chk)
 
-        # Strict Scroll Curtain checkbox
+        # Auto-Blur on Window Drag / Scroll checkbox (Fail-Closed)
         self._scroll_chk = AppKit.NSButton.alloc().initWithFrame_(NSMakeRect(22, 48, 376, 22))
         self._scroll_chk.setButtonType_(AppKit.NSButtonTypeSwitch)
-        self._scroll_chk.setTitle_("Fail-Closed Curtain on Fast Scroll (Strict Zoom Mode)")
+        self._scroll_chk.setTitle_("Auto-Blur While Moving or Scrolling (Fail-Closed)")
         self._scroll_chk.setTarget_(self._target)
         self._scroll_chk.setAction_("onToggleScrollCurtain:")
         content.addSubview_(self._scroll_chk)

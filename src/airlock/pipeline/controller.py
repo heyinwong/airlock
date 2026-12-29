@@ -13,6 +13,7 @@ from airlock.capture.base import (
     CapturedFrame,
     analyze_spatial_motion,
     cgimage_to_gray_thumbnail,
+    compute_boxes_motion_score,
 )
 from airlock.input.typing_monitor import TypingActivityMonitor
 from airlock.ocr.apple_vision import AppleVisionOCR
@@ -46,13 +47,14 @@ class ShieldController:
         typing_monitor: TypingActivityMonitor | None = None,
         audit_logger: SanitizedAuditLogger | None = None,
         timing_logger: OcrTimingLogger | None = None,
-        motion_threshold: float = 3.2,
-        motion_cell_threshold: float = 4.0,
-        motion_scene_ratio: float = 0.35,
+        motion_threshold: float = 1.8,
+        motion_cell_threshold: float = 2.4,
+        motion_scene_ratio: float = 0.25,
+        masked_box_motion_threshold: float = 1.6,
         static_diff_threshold: float = 0.08,
         local_cell_ocr_threshold: float = 1.5,
         static_heartbeat_seconds: float = 1.2,
-        motion_hold_seconds: float = 0.45,
+        motion_hold_seconds: float = 0.16,
         stale_lag_frames: int = 16,
         ignored_bundle_ids: set[str] | None = None,
         frontmost_app_provider: Callable[[], str | None] | None = None,
@@ -68,6 +70,7 @@ class ShieldController:
         self.motion_threshold = motion_threshold
         self.motion_cell_threshold = motion_cell_threshold
         self.motion_scene_ratio = motion_scene_ratio
+        self.masked_box_motion_threshold = masked_box_motion_threshold
         self.static_diff_threshold = static_diff_threshold
         self.local_cell_ocr_threshold = local_cell_ocr_threshold
         self.static_heartbeat_seconds = static_heartbeat_seconds
@@ -80,9 +83,11 @@ class ShieldController:
         # User-togglable runtime flags
         self.active: bool = False
         self.panic_active: bool = False
-        # Default False for smooth daily interaction (no black flashes while moving windows);
-        # users can enable Strict Scroll Curtain in Control Panel / Menu Bar for Zoom demos.
-        self.motion_shield_enabled: bool = False
+        # Fail-closed live frosted blur while windows drag or scroll (prevents secrets
+        # from slipping out from under stationary masks during the ~150ms OCR interval).
+        self.motion_shield_enabled: bool = bool(
+            self.privacy.settings.get("motion_shield_enabled", True)
+        )
         self.typing_shield_enabled: bool = False
         self.style: RedactionStyle = RedactionStyle(
             self.privacy.settings.get("redaction_style", RedactionStyle.FROSTED.value)
@@ -93,10 +98,13 @@ class ShieldController:
         # Internal state
         self._frame_id: int = 0
         self._last_motion_frame_id: int = 0
+        self._last_motion_at: float = 0.0
         self._motion_shield_until: float = 0.0
+        self._needs_post_motion_ocr: bool = False
         self._last_ocr_submit_at: float = 0.0
         self._prev_thumb = None
         self._latest_frame: CapturedFrame | None = None
+        self._last_rendered_boxes: list[RedactionBox] = []
         self._telemetry = FrameTelemetry(capture_backend=self.capture.name)
 
         self._ocr_queue: queue.Queue[tuple[int, CapturedFrame] | None] = queue.Queue(maxsize=1)
@@ -447,31 +455,66 @@ class ShieldController:
                 scene_ratio_threshold=self.motion_scene_ratio,
                 overall_threshold=self.motion_threshold,
             )
-            motion_score = motion.overall_mean
+            box_motion = compute_boxes_motion_score(
+                self._prev_thumb,
+                thumb,
+                [b.rect for b in self._last_rendered_boxes],
+                frame.logical_width,
+                frame.logical_height,
+            )
+            motion_score = max(motion.overall_mean, box_motion)
             self._prev_thumb = thumb
 
-            if motion.is_scene_transition:
-                # Immediately drop old window's masks on scene/window switches (prevents 0.8s ghosting!)
+            masked_moved = box_motion >= self.masked_box_motion_threshold
+            already_shielding_motion = (
+                self.motion_shield_enabled
+                and (now < self._motion_shield_until or self._needs_post_motion_ocr)
+            )
+            # While already blurred from a drag/scroll, keep the blur smoothly held as long as
+            # >=2 grid cells (>=12.5% of region) are still moving (so slow drags never flicker,
+            # while an unrelated single-corner video <=6.25% still lets the blur lift cleanly).
+            continuing_drag = (
+                already_shielding_motion
+                and motion.active_cell_ratio >= 0.125
+                and motion.overall_mean >= 0.8
+            )
+            motion_triggered = motion.is_scene_transition or masked_moved or continuing_drag
+
+            if motion_triggered:
+                # Immediately drop stale mask boxes so old masks never ghost at old coordinates
                 self.privacy.clear_temporal_cache()
                 with self._results_lock:
                     self._ocr_result["boxes"] = []
                 if self.motion_shield_enabled:
                     self._last_motion_frame_id = self._frame_id
+                    self._last_motion_at = now
                     self._motion_shield_until = now + self.motion_hold_seconds
+                    self._needs_post_motion_ocr = True
 
-            # Adaptive OCR submission: scan immediately on any scene OR local-cell change,
-            # otherwise throttle to heartbeat interval when screen is completely static.
+            # Adaptive OCR submission:
+            # - While actively dragging/scrolling under blur, throttle OCR slightly (0.25s) so the
+            #   worker stays free to immediately scan the first sharp settled frame on release.
+            # - On the very first calm frame after motion stops, submit immediately!
             with self._results_lock:
                 last_ocr_fid = int(self._ocr_result["frame_id"])
-            needs_scan = (
-                last_ocr_fid == 0
-                or motion.overall_mean >= self.static_diff_threshold
-                or motion.max_cell_mean >= self.local_cell_ocr_threshold
-                or (now - self._last_ocr_submit_at) >= self.static_heartbeat_seconds
-            )
-            if needs_scan:
+            if self._needs_post_motion_ocr and not motion_triggered:
                 self._submit_latest_frame(self._frame_id, frame)
                 self._last_ocr_submit_at = now
+                self._needs_post_motion_ocr = False
+            elif motion_triggered and self.motion_shield_enabled:
+                if (now - self._last_ocr_submit_at) >= 0.25:
+                    self._submit_latest_frame(self._frame_id, frame)
+                    self._last_ocr_submit_at = now
+            else:
+                needs_scan = (
+                    last_ocr_fid == 0
+                    or motion.overall_mean >= self.static_diff_threshold
+                    or motion.max_cell_mean >= self.local_cell_ocr_threshold
+                    or (now - self._last_ocr_submit_at) >= self.static_heartbeat_seconds
+                )
+                if needs_scan:
+                    self._submit_latest_frame(self._frame_id, frame)
+                    self._last_ocr_submit_at = now
 
         with self._results_lock:
             ocr_fid = int(self._ocr_result["frame_id"])
@@ -482,12 +525,14 @@ class ShieldController:
             nlp_box_count = int(self._ocr_result.get("nlp_box_count", 0))
             ocr_error = self._ocr_result["error"]
 
-        lag = self._frame_id - ocr_fid
         ocr_warming = ocr_fid == 0
+        # Keep fail-closed blur up until Apple Vision finishes scanning a frame at or after
+        # the last detected movement (capped at 1.8s so it can never get stuck).
         ocr_stale = (
             self.motion_shield_enabled
-            and lag > self.stale_lag_frames
+            and self._last_motion_frame_id > 0
             and ocr_fid < self._last_motion_frame_id
+            and (now - self._last_motion_at) < 1.8
         )
         motion_active = self.motion_shield_enabled and now < self._motion_shield_until
         typing_active = self.typing_shield_enabled and self.typing_monitor.is_active(now)
@@ -498,12 +543,17 @@ class ShieldController:
             reason = ShieldReason.WARMUP
         elif typing_active:
             reason = ShieldReason.TYPING
-        elif ocr_stale:
-            reason = ShieldReason.SYNC_LAG
         elif motion_active:
             reason = ShieldReason.MOTION
+        elif ocr_stale:
+            reason = ShieldReason.SYNC_LAG
         else:
             reason = ShieldReason.NONE
+
+        if reason == ShieldReason.NONE:
+            self._last_rendered_boxes = list(boxes)
+        elif reason not in (ShieldReason.MOTION, ShieldReason.SYNC_LAG):
+            self._last_rendered_boxes = []
 
         self._telemetry = FrameTelemetry(
             frame_id=self._frame_id,
@@ -521,12 +571,18 @@ class ShieldController:
             error=ocr_error,
         )
 
-        # Pass below-window CGImage only when MOSAIC style needs live pixelated crops
-        src_img = (
-            self._latest_frame.cg_image
-            if (self.style == RedactionStyle.MOSAIC and self._latest_frame is not None)
-            else None
+        # Pass below-window CGImage for MOSAIC boxes OR real-time frosted blur curtains
+        needs_src_img = self._latest_frame is not None and (
+            self.style == RedactionStyle.MOSAIC
+            or reason
+            in (
+                ShieldReason.MOTION,
+                ShieldReason.SYNC_LAG,
+                ShieldReason.WARMUP,
+                ShieldReason.TYPING,
+            )
         )
+        src_img = self._latest_frame.cg_image if needs_src_img else None
         src_w = self._latest_frame.pixel_width if self._latest_frame is not None else 0
         src_h = self._latest_frame.pixel_height if self._latest_frame is not None else 0
 

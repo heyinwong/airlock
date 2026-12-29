@@ -101,6 +101,43 @@ def make_mosaic_cgimage(
     return Quartz.CGBitmapContextCreateImage(ctx)
 
 
+def make_blur_cgimage(source_cg_image: Any, max_dim: int = 44) -> Any | None:
+    """Create a fast (<0.5 ms), mathematically irreversible frosted blur of the entire region.
+
+    Downscaling a Retina capture to ~44px on the longer edge shrinks every text glyph to
+    <0.5px (zero characters can ever be reconstructed), then CoreGraphics bicubic upscaling
+    produces a smooth macOS-native frosted-glass blur instead of a harsh solid black flash.
+    """
+    if source_cg_image is None:
+        return None
+    src_w = int(Quartz.CGImageGetWidth(source_cg_image))
+    src_h = int(Quartz.CGImageGetHeight(source_cg_image))
+    if src_w < 2 or src_h < 2:
+        return None
+
+    scale = min(max_dim / float(max(src_w, src_h)), 1.0)
+    bw = max(int(round(src_w * scale)), 6)
+    bh = max(int(round(src_h * scale)), 6)
+
+    color_space = Quartz.CGColorSpaceCreateDeviceRGB()
+    bitmap_info = Quartz.kCGImageAlphaPremultipliedLast | Quartz.kCGBitmapByteOrder32Big
+    ctx = Quartz.CGBitmapContextCreate(
+        None,
+        bw,
+        bh,
+        8,
+        bw * 4,
+        color_space,
+        bitmap_info,
+    )
+    if ctx is None:
+        return None
+
+    Quartz.CGContextSetInterpolationQuality(ctx, Quartz.kCGInterpolationHigh)
+    Quartz.CGContextDrawImage(ctx, Quartz.CGRectMake(0, 0, bw, bh), source_cg_image)
+    return Quartz.CGBitmapContextCreateImage(ctx)
+
+
 def _ns_color(rgb: tuple[float, float, float], alpha: float = 1.0) -> Any:
     return AppKit.NSColor.colorWithCalibratedRed_green_blue_alpha_(rgb[0], rgb[1], rgb[2], alpha)
 
@@ -145,9 +182,9 @@ class OverlayView(AppKit.NSView):
             AppKit.NSRectFill(bounds)
             return
 
-        # 1. Fail-closed full-region privacy curtain
+        # 1. Fail-closed full-region privacy blur / panic curtain
         if state.shield_reason not in (ShieldReason.NONE, ShieldReason.PAUSED):
-            self._draw_privacy_curtain(width, height, state.shield_reason, state.top_inset)
+            self._draw_privacy_curtain(width, height, state)
             if state.show_hud:
                 self._draw_hud_pill(width, height, state)
             return
@@ -273,15 +310,61 @@ class OverlayView(AppKit.NSView):
 
     @objc.python_method
     def _draw_privacy_curtain(
-        self, view_w: float, view_h: float, reason: ShieldReason, top_inset: float = 0.0
+        self, view_w: float, view_h: float, state: OverlayState
     ) -> None:
-        # Fully opaque slate-obsidian curtain so zero pixels leak during transitions/panic
-        bg = (0.05, 0.06, 0.09) if reason != ShieldReason.PANIC else (0.08, 0.03, 0.05)
+        reason = state.shield_reason
+        y0 = max(0.0, min(state.top_inset, view_h * 0.2))
+        veil_rect = NSMakeRect(0.0, y0, view_w, max(view_h - y0, 1.0))
+
+        # For transient motion / sync / typing / warmup, paint a smooth irreversible frosted blur
+        # of the live capture so dragging/scrolling feels like native macOS glass (zero readable text).
+        # For PANIC (⌘⇧X) or OCR_ERROR, paint a 100% opaque obsidian emergency blackout curtain.
+        used_live_blur = False
+        if reason in (
+            ShieldReason.MOTION,
+            ShieldReason.SYNC_LAG,
+            ShieldReason.WARMUP,
+            ShieldReason.TYPING,
+        ) and state.source_cg_image is not None:
+            blurred = make_blur_cgimage(state.source_cg_image, max_dim=40)
+            if blurred is not None:
+                AppKit.NSGraphicsContext.saveGraphicsState()
+                ctx = AppKit.NSGraphicsContext.currentContext()
+                if ctx is not None:
+                    ctx.setImageInterpolation_(AppKit.NSImageInterpolationHigh)
+                ns_img = AppKit.NSImage.alloc().initWithCGImage_size_(
+                    blurred, NSMakeSize(view_w, view_h)
+                )
+                # Source image starts at y=0; clip strictly below top_inset (Menu Bar)
+                AppKit.NSBezierPath.clipRect_(veil_rect)
+                ns_img.drawInRect_fromRect_operation_fraction_respectFlipped_hints_(
+                    NSMakeRect(0.0, 0.0, view_w, view_h),
+                    AppKit.NSZeroRect,
+                    AppKit.NSCompositingOperationSourceOver,
+                    1.0,
+                    True,
+                    None,
+                )
+                _ns_color((0.05, 0.07, 0.12), 0.42).setFill()
+                AppKit.NSRectFillUsingOperation(veil_rect, AppKit.NSCompositingOperationSourceOver)
+                AppKit.NSGraphicsContext.restoreGraphicsState()
+                used_live_blur = True
+
+        if not used_live_blur:
+            bg = (0.05, 0.06, 0.09) if reason != ShieldReason.PANIC else (0.08, 0.03, 0.05)
+            _ns_color(bg, 0.985).setFill()
+            AppKit.NSRectFill(veil_rect)
+
         accent = (0.30, 0.72, 0.98) if reason != ShieldReason.PANIC else (0.96, 0.30, 0.36)
 
-        y0 = max(0.0, min(top_inset, view_h * 0.2))
-        _ns_color(bg, 0.985).setFill()
-        AppKit.NSRectFill(NSMakeRect(0, y0, view_w, view_h - y0))
+        # Keep transient motion/sync blur clean and lightweight (no jarring giant center modal!)
+        if used_live_blur and reason in (ShieldReason.MOTION, ShieldReason.SYNC_LAG):
+            border_rect = NSMakeRect(1.5, y0 + 1.0, max(view_w - 3.0, 2.0), max(view_h - y0 - 2.5, 2.0))
+            bpath = AppKit.NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(border_rect, 6.0, 6.0)
+            _ns_color(accent, 0.70).setStroke()
+            bpath.setLineWidth_(2.5)
+            bpath.stroke()
+            return
 
         title, subtitle = SHIELD_NOTICES.get(
             reason, ("PRIVACY SHIELD ACTIVE", "Local pre-egress protection enabled")

@@ -126,9 +126,9 @@ class AirlockMenuBarApp(AppKit.NSObject):
             None,
         )
 
-        # 20 Hz lightweight UI timer (capture + motion check + overlay repaint)
+        # 30 Hz lightweight UI timer (~33 ms motion reaction time before secrets slip out)
         self._timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
-            0.05,
+            0.033,
             self,
             "onTickTimer:",
             None,
@@ -516,6 +516,10 @@ class AirlockMenuBarApp(AppKit.NSObject):
 
     def onToggleMotionShield_(self, _sender):
         self._controller.motion_shield_enabled = not self._controller.motion_shield_enabled
+        self._privacy.settings["motion_shield_enabled"] = self._controller.motion_shield_enabled
+        save_settings(self._privacy.settings, self._settings_path)
+        if self._control_panel is not None:
+            self._control_panel.refresh()
 
     def onToggleTypingShield_(self, _sender):
         self._controller.set_typing_shield(not self._controller.typing_shield_enabled)

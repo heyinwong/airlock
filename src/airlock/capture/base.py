@@ -170,6 +170,49 @@ def analyze_spatial_motion(
     )
 
 
+def compute_boxes_motion_score(
+    prev_thumb: np.ndarray | None,
+    curr_thumb: np.ndarray,
+    box_rects: list[Rect],
+    region_width: float,
+    region_height: float,
+    pad_px: int = 3,
+) -> float:
+    """Return the maximum mean pixel diff inside/around any currently masked RedactionBox.
+
+    Even if a small window containing sensitive data is dragged slowly (moving < 25% of
+    the full display), pixels directly beneath active masks change immediately so Airlock
+    can raise the fail-closed blur veil within a single 33 ms tick before secrets slip out.
+    """
+    if (
+        prev_thumb is None
+        or prev_thumb.shape != curr_thumb.shape
+        or curr_thumb.size == 0
+        or not box_rects
+        or region_width <= 0
+        or region_height <= 0
+    ):
+        return 0.0
+
+    h, w = curr_thumb.shape
+    diff = np.abs(curr_thumb.astype(np.int16) - prev_thumb.astype(np.int16))
+    sx = w / float(region_width)
+    sy = h / float(region_height)
+
+    max_delta = 0.0
+    for r in box_rects:
+        x1 = max(0, int(r.x * sx) - pad_px)
+        y1 = max(0, int(r.y * sy) - pad_px)
+        x2 = min(w, int(r.x2 * sx) + pad_px + 1)
+        y2 = min(h, int(r.y2 * sy) + pad_px + 1)
+        if x2 <= x1 or y2 <= y1:
+            continue
+        val = float(np.mean(diff[y1:y2, x1:x2]))
+        if val > max_delta:
+            max_delta = val
+    return max_delta
+
+
 class CaptureBackend(Protocol):
     """Protocol implemented by macOS screen capture engines."""
 
