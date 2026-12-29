@@ -1,16 +1,14 @@
 """Integration tests for ShieldController state machine, panic curtain, and sanitized audit log."""
 
+from __future__ import annotations
+
 import json
 import time
 
+import pytest
 from PIL import Image, ImageDraw, ImageFont
 
 from airlock.capture.base import CapturedFrame
-from airlock.ocr.apple_vision import pil_to_cgimage
-from airlock.overlay.renderer import OverlayState
-from airlock.pipeline.controller import ShieldController
-from airlock.pipeline.logger import OcrTimingLogger, SanitizedAuditLogger
-from airlock.privacy.engine import PrivacyEngine
 from airlock.types import Rect, ShieldReason
 
 
@@ -56,7 +54,14 @@ class _FakeCapture:
         )
 
 
+@pytest.mark.macos_only
 def test_controller_end_to_end_warmup_redaction_panic_and_sanitized_log(tmp_path):
+    from airlock.ocr.apple_vision import pil_to_cgimage
+    from airlock.overlay.renderer import OverlayState
+    from airlock.pipeline.controller import ShieldController
+    from airlock.pipeline.logger import OcrTimingLogger, SanitizedAuditLogger
+    from airlock.privacy.engine import PrivacyEngine
+
     img = Image.new("RGB", (900, 160), color=(255, 255, 255))
     draw = ImageDraw.Draw(img)
     try:

@@ -1,0 +1,31 @@
+name: macOS Apple Vision Integration
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "src/airlock/ocr/**"
+      - "src/airlock/capture/**"
+      - "src/airlock/overlay/**"
+      - "src/airlock/pipeline/**"
+
+jobs:
+  macos-vision:
+    name: Apple Vision & CoreGraphics (macos-latest)
+    runs-on: macos-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install macOS dependencies
+        run: uv sync --extra dev --python 3.13
+
+      - name: Run headless macOS + Apple Vision tests
+        run: uv run pytest -v -m "not macos_gui"

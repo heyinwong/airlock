@@ -2,24 +2,21 @@
 
 import time
 
-import AppKit
 import numpy as np
 import pytest
-from Foundation import NSDate, NSMakeRect, NSRunLoop
 
 from airlock.capture.base import (
     cgimage_to_gray_thumbnail,
     cgimage_to_rgb_numpy,
     compute_motion_score,
 )
-from airlock.capture.quartz_capture import QuartzBelowWindowCapture
 from airlock.coords import get_primary_screen_height, quartz_to_appkit
-from airlock.overlay.renderer import OverlayState, make_mosaic_cgimage
-from airlock.overlay.window import ClickThroughOverlayWindow
 from airlock.types import Rect
 
 
 def _pump_runloop(seconds: float = 0.08) -> None:
+    from Foundation import NSDate, NSRunLoop
+
     deadline = time.time() + seconds
     rl = NSRunLoop.currentRunLoop()
     while time.time() < deadline:
@@ -35,6 +32,12 @@ def test_click_through_overlay_properties_and_below_window_isolation():
     3. Capturing OnScreenBelowWindow(overlay.window_number) sees the GREEN window underneath
        and ZERO red overlay pixels (breaking the self-capture feedback loop!).
     """
+    import AppKit
+    from Foundation import NSMakeRect
+
+    from airlock.capture.quartz_capture import QuartzBelowWindowCapture
+    from airlock.overlay.renderer import OverlayState, make_mosaic_cgimage
+    from airlock.overlay.window import ClickThroughOverlayWindow
     app = AppKit.NSApplication.sharedApplication()
     app.setActivationPolicy_(AppKit.NSApplicationActivationPolicyAccessory)
 

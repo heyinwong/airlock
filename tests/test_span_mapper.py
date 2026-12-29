@@ -1,8 +1,8 @@
 """Tests for P1 Apple Vision zero-copy OCR and UTF-16 word/span-level bounding boxes."""
 
+import pytest
 from PIL import Image, ImageDraw, ImageFont
 
-from airlock.ocr.apple_vision import AppleVisionOCR
 from airlock.ocr.span_mapper import (
     python_span_to_utf16_nsrange,
     release_line_candidates,
@@ -52,10 +52,13 @@ def test_resolve_span_boxes_proportional_fallback_across_merged_segments():
     assert rects[0].width < line.box.width * 0.6
 
 
+@pytest.mark.macos_only
 def test_live_apple_vision_word_level_bounding_box_precision():
     """Render a crisp synthetic image and prove Apple Vision boundingBoxForRange_error_
     isolates ONLY the secret token rather than blurring the full line.
     """
+    from airlock.ocr.apple_vision import AppleVisionOCR
+
     img = Image.new("RGB", (1100, 260), color=(255, 255, 255))
     draw = ImageDraw.Draw(img)
     font = _load_font(28)

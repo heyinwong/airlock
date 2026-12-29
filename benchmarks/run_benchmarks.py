@@ -23,7 +23,6 @@ from PIL import Image, ImageDraw, ImageFont
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from airlock.ocr.apple_vision import AppleVisionOCR
 from airlock.privacy.engine import PrivacyEngine
 from airlock.types import PrecisionMode, Rect
 
@@ -555,6 +554,8 @@ def generate_visual_assets(snap_report: dict, video_report: dict) -> None:
     for i, text in enumerate(sample_lines):
         draw.text((34, 62 + i * 54), text, fill=(226, 232, 240), font=font)
 
+    from airlock.ocr.apple_vision import AppleVisionOCR
+
     ocr = AppleVisionOCR(accurate=True, uses_language_correction=True, recognition_languages=["en-US"])
     ocr_lines = ocr.recognize_pil(base, frame_id=1, logical_width=float(w_img), logical_height=float(h_img))
 
@@ -626,6 +627,8 @@ def main() -> None:
 
     eval_root = Path(args.eval_root)
     custom_rules = Path(args.custom_rules) if args.custom_rules else None
+    from airlock.ocr.apple_vision import AppleVisionOCR
+
     ocr = AppleVisionOCR(accurate=True, uses_language_correction=True, recognition_languages=["en-US"])
 
     print("[2/4] Running 40-doc clean-text corpus benchmark...")

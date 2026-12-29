@@ -1,17 +1,15 @@
 """Unit tests for 4x4 spatial motion grid, AdaptiveMacCapture failover, and app ignore list."""
 
+from __future__ import annotations
+
 import time
 
 import numpy as np
+import pytest
 from PIL import Image
 
 from airlock.capture.adaptive import AdaptiveMacCapture
 from airlock.capture.base import CapturedFrame, analyze_spatial_motion
-from airlock.ocr.apple_vision import pil_to_cgimage
-from airlock.overlay.renderer import OverlayState
-from airlock.pipeline.controller import ShieldController
-from airlock.pipeline.logger import OcrTimingLogger, SanitizedAuditLogger
-from airlock.privacy.engine import PrivacyEngine
 from airlock.types import Rect, ShieldReason
 
 
@@ -81,7 +79,14 @@ def test_adaptive_capture_failover_to_fallback_after_consecutive_failures():
     assert p.calls == p_calls_before
 
 
+@pytest.mark.macos_only
 def test_controller_pauses_on_ignored_app_while_panic_still_overrides(tmp_path):
+    from airlock.ocr.apple_vision import pil_to_cgimage
+    from airlock.overlay.renderer import OverlayState
+    from airlock.pipeline.controller import ShieldController
+    from airlock.pipeline.logger import OcrTimingLogger, SanitizedAuditLogger
+    from airlock.privacy.engine import PrivacyEngine
+
     img = Image.new("RGB", (320, 120), color=(255, 255, 255))
     cg = pil_to_cgimage(img)
 

@@ -7,9 +7,13 @@ on:
     branches: [main]
 
 jobs:
-  test-macos:
-    name: macOS Apple Silicon Tests (Python 3.13)
-    runs-on: macos-latest
+  core-tests:
+    name: Core Privacy Engine, Validators & Motion Tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
 
     steps:
       - name: Check out repository
@@ -20,11 +24,11 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Install Python 3.13 and dependencies
-        run: uv sync --extra dev --python 3.13
+      - name: Install dependencies (core + dev)
+        run: uv sync --extra dev --python ${{ matrix.python-version }}
 
-      - name: Run unit & Apple Vision tests (headless-safe)
-        run: uv run pytest -v -m "not macos_gui"
+      - name: Run cross-platform unit test suite
+        run: uv run pytest -v -m "not macos_only and not macos_gui"
 
-      - name: Verify standalone modern secrets & AU PII benchmark
+      - name: Run standalone 2026/2027 Secrets & AU PII benchmark
         run: uv run python benchmarks/run_benchmarks.py
