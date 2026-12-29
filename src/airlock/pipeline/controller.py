@@ -80,7 +80,9 @@ class ShieldController:
         # User-togglable runtime flags
         self.active: bool = False
         self.panic_active: bool = False
-        self.motion_shield_enabled: bool = True
+        # Default False for smooth daily interaction (no black flashes while moving windows);
+        # users can enable Strict Scroll Curtain in Control Panel / Menu Bar for Zoom demos.
+        self.motion_shield_enabled: bool = False
         self.typing_shield_enabled: bool = False
         self.style: RedactionStyle = RedactionStyle(
             self.privacy.settings.get("redaction_style", RedactionStyle.FROSTED.value)

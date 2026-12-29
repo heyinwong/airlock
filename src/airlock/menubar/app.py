@@ -467,18 +467,21 @@ class AirlockMenuBarApp(AppKit.NSObject):
             self._sync_curtain_inset()
 
     def onSelectROI_(self, _sender):
-        was_active = self._controller.active
-        if was_active:
-            self._overlay.hide()
+        self._overlay.hide()
 
         def on_done(selected: Rect | None) -> None:
             if selected is not None:
                 self._tracking_display_id = None
                 self._controller.set_region(selected)
                 self._sync_curtain_inset()
-            if was_active:
+                # Selecting a region immediately activates shielding so the user sees results right away
+                self._controller.set_active(True)
+            elif self._controller.active:
                 self._overlay.show()
                 self._controller.tick_ui()
+            if self._control_panel is not None:
+                self._control_panel.show()
+            self._refresh_status_icon()
 
         self._roi_selector = NativeROISelector(on_selected=on_done)
         self._roi_selector.open()

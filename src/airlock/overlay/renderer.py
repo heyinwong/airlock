@@ -152,13 +152,29 @@ class OverlayView(AppKit.NSView):
                 self._draw_hud_pill(width, height, state)
             return
 
-        # 2. Individual sensitive boxes (word/span or line level)
+        # 2. Active zone subtle border + individual sensitive boxes (word/span or line level)
+        if state.shield_reason == ShieldReason.NONE:
+            self._draw_active_region_border(width, height, state.top_inset, len(state.boxes))
+
         for box in state.boxes:
             self._draw_redaction_box(box, width, height, state)
 
         # 3. Compact status pill
         if state.show_hud:
             self._draw_hud_pill(width, height, state)
+
+    @objc.python_method
+    def _draw_active_region_border(
+        self, view_w: float, view_h: float, top_inset: float, masked_count: int
+    ) -> None:
+        """Draw a crisp subtle glowing frame so the user always knows where Airlock is protecting."""
+        y0 = max(1.0, min(top_inset + 1.0, view_h * 0.2))
+        border_rect = NSMakeRect(1.5, y0, max(view_w - 3.0, 2.0), max(view_h - y0 - 1.5, 2.0))
+        color = (0.20, 0.86, 0.58) if masked_count > 0 else (0.30, 0.72, 0.98)
+        path = AppKit.NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(border_rect, 6.0, 6.0)
+        _ns_color(color, 0.55).setStroke()
+        path.setLineWidth_(2.0)
+        path.stroke()
 
     @objc.python_method
     def _draw_redaction_box(
@@ -327,10 +343,17 @@ class OverlayView(AppKit.NSView):
             dot_rgb = (0.28, 0.88, 0.56)
             status_txt = "SHIELD ON"
 
-        label = (
-            f"  {status_txt} · {len(state.boxes)} masked · "
-            f"{tel.ocr_ms:.0f}ms · local-only"
-        )
+        if state.shield_reason == ShieldReason.NONE:
+            if len(state.boxes) > 0:
+                detail = f"{len(state.boxes)} masked"
+            else:
+                detail = f"watching {tel.line_count} lines · 0 secrets"
+            label = f"  AIRLOCK ON · {detail} · {tel.ocr_ms:.0f}ms · local"
+        else:
+            label = (
+                f"  {status_txt} · {len(state.boxes)} masked · "
+                f"{tel.ocr_ms:.0f}ms · local"
+            )
         attrs = {
             AppKit.NSFontAttributeName: AppKit.NSFont.monospacedSystemFontOfSize_weight_(
                 10.5, AppKit.NSFontWeightMedium
@@ -342,7 +365,7 @@ class OverlayView(AppKit.NSView):
         pill_w = txt_size.width + 26.0
         pill_h = 24.0
         px = max(12.0, view_w - pill_w - 14.0)
-        py = 12.0
+        py = max(12.0, state.top_inset + 10.0)
 
         pill_rect = NSMakeRect(px, py, pill_w, pill_h)
         pill_path = AppKit.NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(

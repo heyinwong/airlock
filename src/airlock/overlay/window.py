@@ -48,12 +48,21 @@ class ClickThroughOverlayWindow:
             appkit_rect.width,
             appkit_rect.height,
         )
-        self._window = AppKit.NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+        # Use non-activating NSPanel so the overlay reliably floats over BOTH regular
+        # Desktop Spaces AND macOS Full-Screen App Spaces without stealing focus.
+        style_mask = (
+            AppKit.NSWindowStyleMaskBorderless
+            | AppKit.NSWindowStyleMaskNonactivatingPanel
+        )
+        self._window = AppKit.NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
             ns_rect,
-            AppKit.NSWindowStyleMaskBorderless,
+            style_mask,
             AppKit.NSBackingStoreBuffered,
             False,
         )
+        self._window.setFloatingPanel_(True)
+        self._window.setHidesOnDeactivate_(False)
+        self._window.setWorksWhenModal_(True)
         self._window.setOpaque_(False)
         self._window.setBackgroundColor_(AppKit.NSColor.clearColor())
         self._window.setHasShadow_(False)
