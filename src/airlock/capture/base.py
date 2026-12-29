@@ -101,12 +101,73 @@ def cgimage_to_rgb_numpy(cg_image: Any) -> np.ndarray:
     return rgba[:, :, :3].copy()
 
 
+@dataclass(frozen=True, slots=True)
+class MotionAnalysis:
+    """Spatial 4x4 grid motion telemetry to separate scene transitions from corner animations."""
+
+    overall_mean: float
+    active_cell_ratio: float
+    max_cell_mean: float
+    is_scene_transition: bool
+
+
 def compute_motion_score(prev_thumb: np.ndarray | None, curr_thumb: np.ndarray) -> float:
     """Mean absolute pixel intensity delta between consecutive grayscale thumbnails."""
     if prev_thumb is None or prev_thumb.shape != curr_thumb.shape:
         return 0.0
     diff = np.abs(curr_thumb.astype(np.int16) - prev_thumb.astype(np.int16))
     return float(np.mean(diff))
+
+
+def analyze_spatial_motion(
+    prev_thumb: np.ndarray | None,
+    curr_thumb: np.ndarray,
+    grid_rows: int = 4,
+    grid_cols: int = 4,
+    cell_threshold: float = 4.0,
+    scene_ratio_threshold: float = 0.35,
+    overall_threshold: float = 3.2,
+) -> MotionAnalysis:
+    """Evaluate motion across a spatial grid so corner videos/GIFs don't flash full-screen curtains.
+
+    - A single-quadrant animation (e.g., YouTube/Slack GIF) raises ``max_cell_mean`` so
+      background OCR still runs immediately, while ``active_cell_ratio`` stays low (< 0.35)
+      and avoids interrupting the entire screen with a fail-closed curtain.
+    - Scrolling, tab switches, or Space swipes move >= 35% of cells simultaneously and
+      immediately trigger ``is_scene_transition = True``.
+    """
+    if prev_thumb is None or prev_thumb.shape != curr_thumb.shape or curr_thumb.size == 0:
+        return MotionAnalysis(0.0, 0.0, 0.0, False)
+
+    diff = np.abs(curr_thumb.astype(np.int16) - prev_thumb.astype(np.int16))
+    overall = float(np.mean(diff))
+
+    h, w = diff.shape
+    rows = max(1, min(grid_rows, h))
+    cols = max(1, min(grid_cols, w))
+    r_edges = np.linspace(0, h, rows + 1, dtype=int)
+    c_edges = np.linspace(0, w, cols + 1, dtype=int)
+
+    active_cells = 0
+    total_cells = rows * cols
+    max_cell = 0.0
+    for r in range(rows):
+        for c in range(cols):
+            patch = diff[r_edges[r] : r_edges[r + 1], c_edges[c] : c_edges[c + 1]]
+            cell_mean = float(np.mean(patch)) if patch.size else 0.0
+            if cell_mean > max_cell:
+                max_cell = cell_mean
+            if cell_mean >= cell_threshold:
+                active_cells += 1
+
+    ratio = active_cells / max(total_cells, 1)
+    is_scene = (overall >= overall_threshold) and (ratio >= scene_ratio_threshold)
+    return MotionAnalysis(
+        overall_mean=overall,
+        active_cell_ratio=ratio,
+        max_cell_mean=max_cell,
+        is_scene_transition=is_scene,
+    )
 
 
 class CaptureBackend(Protocol):

@@ -4,6 +4,7 @@ import time
 
 import AppKit
 import numpy as np
+import pytest
 from Foundation import NSDate, NSMakeRect, NSRunLoop
 
 from airlock.capture.base import (
@@ -25,6 +26,7 @@ def _pump_runloop(seconds: float = 0.08) -> None:
         rl.runUntilDate_(NSDate.dateWithTimeIntervalSinceNow_(0.015))
 
 
+@pytest.mark.macos_gui
 def test_click_through_overlay_properties_and_below_window_isolation():
     """Prove empirically on macOS WindowServer:
     1. ClickThroughOverlayWindow is click-through (ignoresMouseEvents=True) and visible to

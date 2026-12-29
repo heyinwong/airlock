@@ -5,15 +5,15 @@ from __future__ import annotations
 import queue
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
+from airlock.capture.adaptive import AdaptiveMacCapture
 from airlock.capture.base import (
     CaptureBackend,
     CapturedFrame,
+    analyze_spatial_motion,
     cgimage_to_gray_thumbnail,
-    compute_motion_score,
 )
-from airlock.capture.quartz_capture import QuartzBelowWindowCapture
 from airlock.input.typing_monitor import TypingActivityMonitor
 from airlock.ocr.apple_vision import AppleVisionOCR
 from airlock.overlay.renderer import OverlayState
@@ -47,13 +47,18 @@ class ShieldController:
         audit_logger: SanitizedAuditLogger | None = None,
         timing_logger: OcrTimingLogger | None = None,
         motion_threshold: float = 3.2,
+        motion_cell_threshold: float = 4.0,
+        motion_scene_ratio: float = 0.35,
         static_diff_threshold: float = 0.08,
+        local_cell_ocr_threshold: float = 1.5,
         static_heartbeat_seconds: float = 1.2,
         motion_hold_seconds: float = 0.45,
         stale_lag_frames: int = 16,
+        ignored_bundle_ids: set[str] | None = None,
+        frontmost_app_provider: Callable[[], str | None] | None = None,
     ) -> None:
         self.overlay = overlay
-        self.capture = capture_backend or QuartzBelowWindowCapture(best_resolution=True)
+        self.capture = capture_backend or AdaptiveMacCapture()
         self.ocr = ocr_engine or AppleVisionOCR(accurate=True, uses_language_correction=True)
         self.privacy = privacy_engine or PrivacyEngine(profile="developer")
         self.typing_monitor = typing_monitor or TypingActivityMonitor(hold_seconds=1.2)
@@ -61,10 +66,16 @@ class ShieldController:
         self.timing_logger = timing_logger or OcrTimingLogger(enabled=True)
 
         self.motion_threshold = motion_threshold
+        self.motion_cell_threshold = motion_cell_threshold
+        self.motion_scene_ratio = motion_scene_ratio
         self.static_diff_threshold = static_diff_threshold
+        self.local_cell_ocr_threshold = local_cell_ocr_threshold
         self.static_heartbeat_seconds = static_heartbeat_seconds
         self.motion_hold_seconds = motion_hold_seconds
         self.stale_lag_frames = stale_lag_frames
+        self.ignored_bundle_ids: set[str] = set(ignored_bundle_ids or ())
+        self._frontmost_app_provider = frontmost_app_provider
+        self.curtain_top_inset: float = 0.0
 
         # User-togglable runtime flags
         self.active: bool = False
@@ -198,6 +209,19 @@ class ShieldController:
         self.privacy.clear_temporal_cache()
         self._last_ocr_submit_at = 0.0
 
+    def _frontmost_bundle_id(self) -> str | None:
+        if self._frontmost_app_provider is not None:
+            return self._frontmost_app_provider()
+        if not self.ignored_bundle_ids:
+            return None
+        try:
+            import AppKit
+
+            app = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
+            return str(app.bundleIdentifier()) if app and app.bundleIdentifier() else None
+        except Exception:
+            return None
+
     def _paint_panic_immediately(self) -> None:
         self._telemetry.shield_reason = ShieldReason.PANIC
         self.overlay.update_state(
@@ -208,6 +232,7 @@ class ShieldController:
                 show_badges=self.show_badges,
                 show_hud=self.show_hud,
                 telemetry=self._telemetry,
+                top_inset=self.curtain_top_inset,
             )
         )
 
@@ -279,6 +304,24 @@ class ShieldController:
             self._telemetry.active_box_count = 0
             return self._telemetry
 
+        # Pause cleanly when frontmost application is explicitly allow-listed (e.g., video player)
+        front_bid = self._frontmost_bundle_id()
+        if front_bid and front_bid in self.ignored_bundle_ids:
+            self._telemetry.shield_reason = ShieldReason.PAUSED
+            self._telemetry.active_box_count = 0
+            self.overlay.update_state(
+                OverlayState(
+                    boxes=[],
+                    style=self.style,
+                    shield_reason=ShieldReason.PAUSED,
+                    show_badges=self.show_badges,
+                    show_hud=False,
+                    telemetry=self._telemetry,
+                    top_inset=self.curtain_top_inset,
+                )
+            )
+            return self._telemetry
+
         t_cap = time.perf_counter()
         frame = self.capture.grab(
             self.overlay.quartz_rect,
@@ -291,20 +334,28 @@ class ShieldController:
             self._frame_id += 1
             self._latest_frame = frame
             thumb = cgimage_to_gray_thumbnail(frame.cg_image)
-            motion_score = compute_motion_score(self._prev_thumb, thumb)
+            motion = analyze_spatial_motion(
+                self._prev_thumb,
+                thumb,
+                cell_threshold=self.motion_cell_threshold,
+                scene_ratio_threshold=self.motion_scene_ratio,
+                overall_threshold=self.motion_threshold,
+            )
+            motion_score = motion.overall_mean
             self._prev_thumb = thumb
 
-            if self.motion_shield_enabled and motion_score > self.motion_threshold:
+            if self.motion_shield_enabled and motion.is_scene_transition:
                 self._last_motion_frame_id = self._frame_id
                 self._motion_shield_until = now + self.motion_hold_seconds
 
-            # Adaptive OCR submission: scan immediately on visual change or first frame,
+            # Adaptive OCR submission: scan immediately on any scene OR local-cell change,
             # otherwise throttle to heartbeat interval when screen is completely static.
             with self._results_lock:
                 last_ocr_fid = int(self._ocr_result["frame_id"])
             needs_scan = (
                 last_ocr_fid == 0
-                or motion_score >= self.static_diff_threshold
+                or motion.overall_mean >= self.static_diff_threshold
+                or motion.max_cell_mean >= self.local_cell_ocr_threshold
                 or (now - self._last_ocr_submit_at) >= self.static_heartbeat_seconds
             )
             if needs_scan:
@@ -376,6 +427,7 @@ class ShieldController:
                 source_pixel_width=src_w,
                 source_pixel_height=src_h,
                 telemetry=self._telemetry,
+                top_inset=self.curtain_top_inset,
             )
         )
         if ocr_fid > 0 and self._frame_id % 20 == 0:

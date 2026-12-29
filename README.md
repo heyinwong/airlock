@@ -1,5 +1,10 @@
 # Airlock
 
+[![CI](https://github.com/heyinwong/airlock/actions/workflows/ci.yml/badge.svg)](https://github.com/heyinwong/airlock/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/heyinwong/airlock?color=34d399)](https://github.com/heyinwong/airlock/releases/latest)
+[![macOS 13+](https://img.shields.io/badge/macOS-13%2B%20Apple%20Silicon-38bdf8)](https://github.com/heyinwong/airlock/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-slate.svg)](LICENSE)
+
 **A zero-cloud, pre-egress privacy airlock for your Mac's screen — before pixels hit Zoom, Google Meet, or screen-reading AI agents.**
 
 Airlock protects API keys, JWTs, database credentials, credit cards, and personal identifiers **locally on Apple Silicon before a single pixel leaves your machine**. No OBS virtual cameras, no cloud OCR, no plaintext secret logs — just a lightweight native macOS Menu Bar app with a click-through compositor shield.
@@ -53,7 +58,9 @@ Traditional blur tools either run *after* pixels already leave your computer or 
 1. **Native Click-Through Compositor Shield (No OBS Required)**
    - Borderless transparent AppKit `NSWindow` (`ignoresMouseEvents=True`, `NSWindowSharingReadOnly`) floats over normal and full-screen Spaces while remaining cleanly beneath the macOS Menu Bar dropdown.
    - Captures *only* windows below itself via `CGWindowListCreateImage(..., kCGWindowListOptionOnScreenBelowWindow, overlay.windowNumber)` — completely breaking the self-capture feedback loop even when the full-screen Fail-Closed curtain is raised.
-   - Includes a ready `ScreenCaptureKit` fallback backend (`SCContentFilter` excluding Airlock's overlay window).
+   - **Automatic `ScreenCaptureKit` Failover**: seamlessly switches to `SCContentFilter` excluding Airlock's overlay window if Quartz ever fails to return frames.
+   - **4×4 Spatial Motion Grid**: distinguishes true scrolling/window-switching (`≥35%` of screen cells moving) from single-corner animations (YouTube videos, Slack GIFs) so corner motion still triggers instant local OCR without flashing a full-screen curtain.
+   - **Display Hotplug & App Ignore List**: listens to `NSApplicationDidChangeScreenParametersNotification` to auto-realign when plugging/unplugging external monitors, and supports per-app pause from the Menu Bar (while `⌘⇧X` Emergency Curtain always overrides).
 2. **Word / Sub-Word Surgical Redaction**
    - Zero-copy `CGImageRef → VNImageRequestHandler` pipeline removes CPU JPEG encode/decode latency and compression noise.
    - Resolves exact character spans (UTF-16 `NSRange`-safe for emojis & CJK) via Apple Vision `VNRecognizedText.boundingBoxForRange_error_`, enhanced with a hybrid sub-word refiner for space-less `.env` and DB URI tokens (`OPENAI_API_KEY=████`, `postgresql://admin:████@db.prod:5432/app`).
@@ -107,7 +114,18 @@ Evaluated apples-to-apples against our 40-document contextual corpus, 240 styled
 
 ---
 
-## Quickstart (macOS, Apple Silicon Recommended)
+## Install & Quickstart (macOS 13+, Apple Silicon)
+
+### Option A — Standalone macOS App (`Airlock.dmg`)
+
+1. Download **`Airlock-0.1.0-arm64.dmg`** from [GitHub Releases](https://github.com/heyinwong/airlock/releases/latest) and drag **Airlock.app** into `/Applications`.
+2. Because `v0.1.0` is ad-hoc signed (Apple Developer ID notarization planned for `v0.2`), clear macOS quarantine once before first launch:
+   ```bash
+   xattr -cr /Applications/Airlock.app
+   ```
+3. Launch **Airlock** from Spotlight / Applications → click the shield icon in your top Menu Bar → grant **Screen Recording** permission once when prompted.
+
+### Option B — Developer CLI via `uv`
 
 Requires **macOS 13+**, **Python 3.11–3.13**, and [`uv`](https://docs.astral.sh/uv/).
 
@@ -150,6 +168,13 @@ uv sync --extra bench
 uv run python benchmarks/run_benchmarks.py
 ```
 
+### Building the Standalone `.app` & `.dmg` Locally
+
+```bash
+uv run --with pyinstaller python packaging/build_app.py
+# Produces dist/Airlock.app and dist/Airlock-0.1.0-arm64.dmg (+ .sha256)
+```
+
 ### Running Tests
 
 ```bash
@@ -167,6 +192,7 @@ src/airlock/
 ├── types.py              # Rect, DisplayInfo, OCRLine, DetectionSpan, RedactionBox, Telemetry
 ├── coords.py             # AppKit <-> Quartz <-> Vision <-> Retina coordinate math
 ├── capture/
+│   ├── adaptive.py       # Quartz primary with automatic ScreenCaptureKit failover
 │   ├── quartz_capture.py # Primary: CGWindowListCreateImage(OnScreenBelowWindow)
 │   └── sck_capture.py    # Fallback: ScreenCaptureKit excluding overlay NSWindow
 ├── ocr/

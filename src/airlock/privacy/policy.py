@@ -135,6 +135,7 @@ def build_settings(profile: str = "developer") -> dict[str, Any]:
         "enable_nlp": False,
         "show_badges": True,
         "show_hud": True,
+        "ignored_bundle_ids": [],
         "categories": categories,
     }
 
@@ -162,6 +163,7 @@ def load_settings(path: str | Path | None = None, profile: str = "developer") ->
         "enable_nlp",
         "show_badges",
         "show_hud",
+        "ignored_bundle_ids",
     ):
         if key in raw:
             merged[key] = raw[key]

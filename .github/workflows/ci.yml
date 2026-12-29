@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-macos:
+    name: macOS Apple Silicon Tests (Python ${{ matrix.python-version }})
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python ${{ matrix.python-version }} and dependencies
+        run: uv sync --extra dev --python ${{ matrix.python-version }}
+
+      - name: Run unit & Apple Vision tests (headless-safe)
+        run: uv run pytest -v -m "not macos_gui"
+
+      - name: Verify standalone modern secrets & AU PII benchmark
+        run: uv run python benchmarks/run_benchmarks.py

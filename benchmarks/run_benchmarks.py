@@ -17,13 +17,8 @@ import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
-import cv2
-import matplotlib
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "src"))
@@ -290,6 +285,8 @@ def run_video_replay_benchmark(
     eval_root: Path,
     custom_rules_path: Path | None = None,
 ) -> dict:
+    import cv2
+
     video_dir = eval_root / "styled_snapshot_gold_set" / "video"
     manifest = json.loads((video_dir / "video_manifest.json").read_text(encoding="utf-8"))
     video_path = video_dir / Path(manifest["video"]).name
@@ -460,6 +457,11 @@ def run_modern_secrets_and_au_benchmark() -> dict:
 
 
 def generate_visual_assets(snap_report: dict, video_report: dict) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
     IMG_DIR.mkdir(parents=True, exist_ok=True)
 
     # 1. Benchmark Comparison Chart (Baseline JPEG+Line vs Airlock Zero-Copy+Span)

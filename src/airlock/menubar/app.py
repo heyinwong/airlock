@@ -68,6 +68,7 @@ class AirlockMenuBarApp(AppKit.NSObject):
         self._controller = ShieldController(
             overlay=self._overlay,
             privacy_engine=self._privacy,
+            ignored_bundle_ids=set(self._privacy.settings.get("ignored_bundle_ids", [])),
         )
         self._hotkeys = CarbonHotkeyManager()
         self._roi_selector: NativeROISelector | None = None
@@ -78,11 +79,42 @@ class AirlockMenuBarApp(AppKit.NSObject):
         self._toggle_item = None
         self._panic_item = None
         self._last_icon_state = None
+        self._tracking_display_id: int | None = self._detect_current_display_id()
+        self._sync_curtain_inset()
         return self
+
+    @objc.python_method
+    def _detect_current_display_id(self) -> int | None:
+        for disp in get_mac_displays():
+            if disp.quartz_frame == self._overlay.quartz_rect:
+                return disp.display_id
+        return None
+
+    @objc.python_method
+    def _sync_curtain_inset(self) -> None:
+        # Leave macOS Menu Bar clear when overlay starts at the top of a display
+        if self._tracking_display_id is not None:
+            try:
+                screen = AppKit.NSScreen.mainScreen()
+                if screen is not None:
+                    sf = screen.frame()
+                    vf = screen.visibleFrame()
+                    mb_h = max(0.0, float((sf.origin.y + sf.size.height) - (vf.origin.y + vf.size.height)))
+                    self._controller.curtain_top_inset = mb_h
+                    return
+            except Exception:
+                pass
+        self._controller.curtain_top_inset = 0.0
 
     def applicationDidFinishLaunching_(self, _notification):
         self._setup_status_bar()
         self._register_hotkeys()
+        AppKit.NSNotificationCenter.defaultCenter().addObserver_selector_name_object_(
+            self,
+            "onScreenParametersChanged:",
+            AppKit.NSApplicationDidChangeScreenParametersNotification,
+            None,
+        )
 
         # 20 Hz lightweight UI timer (capture + motion check + overlay repaint)
         self._timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
@@ -97,11 +129,25 @@ class AirlockMenuBarApp(AppKit.NSObject):
             self._controller.set_active(True)
         self._refresh_status_icon()
 
+    def onScreenParametersChanged_(self, _notification):
+        """Auto-realign full-screen overlay when external monitors are plugged/unplugged or scaled."""
+        if self._tracking_display_id is None:
+            return
+        displays = get_mac_displays()
+        if not displays:
+            return
+        target = next((d for d in displays if d.display_id == self._tracking_display_id), displays[0])
+        self._tracking_display_id = target.display_id
+        self._controller.set_region(target.quartz_frame)
+        self._sync_curtain_inset()
+
     def applicationWillTerminate_(self, _notification):
+        AppKit.NSNotificationCenter.defaultCenter().removeObserver_(self)
         if self._timer is not None:
             self._timer.invalidate()
         self._hotkeys.unregister_all()
         self._controller.stop()
+        self._privacy.settings["ignored_bundle_ids"] = sorted(self._controller.ignored_bundle_ids)
         save_settings(self._privacy.settings, self._settings_path)
 
     @objc.python_method
@@ -159,7 +205,7 @@ class AirlockMenuBarApp(AppKit.NSObject):
             btn.setImage_(img)
             btn.setTitle_(title)
         else:
-            btn.setTitle_("VS!" if self._controller.panic_active else ("VS" if self._controller.active else "vs"))
+            btn.setTitle_("AL!" if self._controller.panic_active else ("AL" if self._controller.active else "al"))
 
     def onTickTimer_(self, _timer):
         self._controller.tick_ui()
@@ -338,6 +384,25 @@ class AirlockMenuBarApp(AppKit.NSObject):
             action="onToggleHUD:",
             checked=self._controller.show_hud,
         )
+        opt_menu.addItem_(AppKit.NSMenuItem.separatorItem())
+        front_app = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
+        if front_app and front_app.bundleIdentifier():
+            bid = str(front_app.bundleIdentifier())
+            app_name = str(front_app.localizedName() or bid)
+            is_ignored = bid in self._controller.ignored_bundle_ids
+            self._add_item(
+                opt_menu,
+                f"Pause While Using {app_name}",
+                action="onToggleIgnoreApp:",
+                represented=bid,
+                checked=is_ignored,
+            )
+        if self._controller.ignored_bundle_ids:
+            self._add_item(
+                opt_menu,
+                f"Clear Ignored Apps ({len(self._controller.ignored_bundle_ids)})",
+                action="onClearIgnoredApps:",
+            )
         opt_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("Shield Options", None, "")
         opt_item.setSubmenu_(opt_menu)
         menu.addItem_(opt_item)
@@ -361,6 +426,8 @@ class AirlockMenuBarApp(AppKit.NSObject):
         rect = sender.representedObject()
         if isinstance(rect, Rect):
             self._controller.set_region(rect)
+            self._tracking_display_id = self._detect_current_display_id()
+            self._sync_curtain_inset()
 
     def onSelectROI_(self, _sender):
         was_active = self._controller.active
@@ -369,7 +436,9 @@ class AirlockMenuBarApp(AppKit.NSObject):
 
         def on_done(selected: Rect | None) -> None:
             if selected is not None:
+                self._tracking_display_id = None
                 self._controller.set_region(selected)
+                self._sync_curtain_inset()
             if was_active:
                 self._overlay.show()
                 self._controller.tick_ui()
@@ -415,6 +484,22 @@ class AirlockMenuBarApp(AppKit.NSObject):
     def onToggleHUD_(self, _sender):
         self._controller.show_hud = not self._controller.show_hud
         self._privacy.settings["show_hud"] = self._controller.show_hud
+
+    def onToggleIgnoreApp_(self, sender):
+        bid = str(sender.representedObject() or "")
+        if not bid:
+            return
+        if bid in self._controller.ignored_bundle_ids:
+            self._controller.ignored_bundle_ids.discard(bid)
+        else:
+            self._controller.ignored_bundle_ids.add(bid)
+        self._privacy.settings["ignored_bundle_ids"] = sorted(self._controller.ignored_bundle_ids)
+        save_settings(self._privacy.settings, self._settings_path)
+
+    def onClearIgnoredApps_(self, _sender):
+        self._controller.ignored_bundle_ids.clear()
+        self._privacy.settings["ignored_bundle_ids"] = []
+        save_settings(self._privacy.settings, self._settings_path)
 
     def onCheckPermissions_(self, _sender):
         granted = has_screen_recording_permission()

@@ -1,10 +1,12 @@
 """Test Carbon HIToolbox global hotkey registration & cleanup on macOS."""
 
 import AppKit
+import pytest
 
 from airlock.input.hotkey import CarbonHotkeyManager, MOD_CMD, MOD_SHIFT
 
 
+@pytest.mark.macos_gui
 def test_carbon_hotkey_register_and_unregister_without_accessibility():
     app = AppKit.NSApplication.sharedApplication()
     app.setActivationPolicy_(AppKit.NSApplicationActivationPolicyAccessory)

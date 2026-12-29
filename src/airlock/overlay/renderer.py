@@ -49,6 +49,7 @@ class OverlayState:
     source_pixel_width: int = 0
     source_pixel_height: int = 0
     telemetry: FrameTelemetry = field(default_factory=FrameTelemetry)
+    top_inset: float = 0.0  # Menu Bar height so curtains stay cleanly below macOS Menu Bar
     debug_solid_rgba: tuple[float, float, float, float] | None = None  # Used by self-capture test
 
 
@@ -146,7 +147,7 @@ class OverlayView(AppKit.NSView):
 
         # 1. Fail-closed full-region privacy curtain
         if state.shield_reason not in (ShieldReason.NONE, ShieldReason.PAUSED):
-            self._draw_privacy_curtain(width, height, state.shield_reason)
+            self._draw_privacy_curtain(width, height, state.shield_reason, state.top_inset)
             if state.show_hud:
                 self._draw_hud_pill(width, height, state)
             return
@@ -239,7 +240,7 @@ class OverlayView(AppKit.NSView):
 
         # Micro badge inside or above box when space allows
         if state.show_badges and r.width >= 36.0 and r.height >= 12.0:
-            label = box.rule_name if len(box.rule_name) <= 10 else box.category.upper()
+            label = box.rule_name if len(box.rule_name) <= 16 else box.category.upper()
             attrs = {
                 AppKit.NSFontAttributeName: AppKit.NSFont.monospacedSystemFontOfSize_weight_(
                     min(9.5, max(7.5, r.height * 0.52)),
@@ -255,13 +256,16 @@ class OverlayView(AppKit.NSView):
                 ns_text.drawAtPoint_withAttributes_(NSMakePoint(tx, ty), attrs)
 
     @objc.python_method
-    def _draw_privacy_curtain(self, view_w: float, view_h: float, reason: ShieldReason) -> None:
+    def _draw_privacy_curtain(
+        self, view_w: float, view_h: float, reason: ShieldReason, top_inset: float = 0.0
+    ) -> None:
         # Fully opaque slate-obsidian curtain so zero pixels leak during transitions/panic
         bg = (0.05, 0.06, 0.09) if reason != ShieldReason.PANIC else (0.08, 0.03, 0.05)
         accent = (0.30, 0.72, 0.98) if reason != ShieldReason.PANIC else (0.96, 0.30, 0.36)
 
+        y0 = max(0.0, min(top_inset, view_h * 0.2))
         _ns_color(bg, 0.985).setFill()
-        AppKit.NSRectFill(NSMakeRect(0, 0, view_w, view_h))
+        AppKit.NSRectFill(NSMakeRect(0, y0, view_w, view_h - y0))
 
         title, subtitle = SHIELD_NOTICES.get(
             reason, ("PRIVACY SHIELD ACTIVE", "Local pre-egress protection enabled")

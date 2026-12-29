@@ -48,3 +48,6 @@ packages = ["src/airlock"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+markers = [
+    "macos_gui: requires an active interactive macOS WindowServer display",
+]
