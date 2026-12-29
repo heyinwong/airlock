@@ -1,0 +1,361 @@
+"""Native CoreGraphics / AppKit overlay renderer (Frosted, Irreversible Mosaic, Solid, Curtain)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+import AppKit
+import objc
+import Quartz
+from Foundation import NSMakePoint, NSMakeRect, NSMakeSize
+
+from airlock.coords import local_points_to_cgimage_pixels
+from airlock.types import FrameTelemetry, RedactionBox, RedactionStyle, ShieldReason
+
+# Category accent RGB tuples (0..1)
+CATEGORY_ACCENTS: dict[str, tuple[float, float, float]] = {
+    "Security": (0.96, 0.36, 0.42),
+    "Identity": (0.98, 0.68, 0.28),
+    "Financial": (0.45, 0.62, 0.98),
+    "PII": (0.28, 0.78, 0.96),
+    "Location": (0.32, 0.84, 0.58),
+    "Business": (0.76, 0.50, 0.96),
+    "Education": (0.30, 0.82, 0.80),
+    "Numeric": (0.82, 0.80, 0.42),
+    "Custom": (0.98, 0.55, 0.38),
+}
+
+SHIELD_NOTICES: dict[ShieldReason, tuple[str, str]] = {
+    ShieldReason.PANIC: ("EMERGENCY PRIVACY CURTAIN", "Press ⌘⇧X or use Menu Bar to resume"),
+    ShieldReason.WARMUP: ("INITIALIZING SHIELD…", "Screen hidden until first local scan completes"),
+    ShieldReason.MOTION: ("SCREEN CHANGING", "Fail-closed shield active while content settles"),
+    ShieldReason.TYPING: ("TYPING SHIELD ACTIVE", "Hiding input until local scan verifies"),
+    ShieldReason.SYNC_LAG: ("SYNCING LOCAL OCR…", "Holding shield until detection catches up"),
+    ShieldReason.OCR_ERROR: ("OCR RECOVERY SHIELD", "Fail-closed active while Apple Vision recovers"),
+}
+
+
+@dataclass(slots=True)
+class OverlayState:
+    """Immutable-style snapshot rendered by OverlayView on the AppKit main thread."""
+
+    boxes: list[RedactionBox] = field(default_factory=list)
+    style: RedactionStyle = RedactionStyle.FROSTED
+    shield_reason: ShieldReason = ShieldReason.NONE
+    show_badges: bool = True
+    show_hud: bool = True
+    source_cg_image: Any = None  # Latest below-window CGImageRef (only needed for MOSAIC style)
+    source_pixel_width: int = 0
+    source_pixel_height: int = 0
+    telemetry: FrameTelemetry = field(default_factory=FrameTelemetry)
+    debug_solid_rgba: tuple[float, float, float, float] | None = None  # Used by self-capture test
+
+
+def make_mosaic_cgimage(
+    source_cg_image: Any,
+    pixel_rect_x: float,
+    pixel_rect_y: float,
+    pixel_rect_w: float,
+    pixel_rect_h: float,
+    block_pixels: int = 18,
+) -> Any | None:
+    """Create an irreversible pixelated mosaic CGImage cropped from source_cg_image.
+
+    Downscales the sensitive crop to a coarse grid (e.g. 18px blocks) so original glyphs
+    cannot be reconstructed even with deconvolution attacks.
+    """
+    if source_cg_image is None or pixel_rect_w < 2 or pixel_rect_h < 2:
+        return None
+
+    crop_rect = Quartz.CGRectMake(
+        float(pixel_rect_x),
+        float(pixel_rect_y),
+        float(pixel_rect_w),
+        float(pixel_rect_h),
+    )
+    cropped = Quartz.CGImageCreateWithImageInRect(source_cg_image, crop_rect)
+    if cropped is None:
+        return None
+
+    grid_w = max(int(pixel_rect_w // max(block_pixels, 4)), 2)
+    grid_h = max(int(pixel_rect_h // max(block_pixels, 4)), 2)
+
+    color_space = Quartz.CGColorSpaceCreateDeviceRGB()
+    bitmap_info = Quartz.kCGImageAlphaPremultipliedLast | Quartz.kCGBitmapByteOrder32Big
+    ctx = Quartz.CGBitmapContextCreate(
+        None,
+        grid_w,
+        grid_h,
+        8,
+        grid_w * 4,
+        color_space,
+        bitmap_info,
+    )
+    if ctx is None:
+        return None
+
+    Quartz.CGContextSetInterpolationQuality(ctx, Quartz.kCGInterpolationMedium)
+    Quartz.CGContextDrawImage(ctx, Quartz.CGRectMake(0, 0, grid_w, grid_h), cropped)
+    return Quartz.CGBitmapContextCreateImage(ctx)
+
+
+def _ns_color(rgb: tuple[float, float, float], alpha: float = 1.0) -> Any:
+    return AppKit.NSColor.colorWithCalibratedRed_green_blue_alpha_(rgb[0], rgb[1], rgb[2], alpha)
+
+
+class OverlayView(AppKit.NSView):
+    """Flipped transparent NSView painting click-through redaction masks & fail-closed curtains."""
+
+    def initWithFrame_(self, frame):
+        self = objc.super(OverlayView, self).initWithFrame_(frame)
+        if self is None:
+            return None
+        self._state = OverlayState()
+        return self
+
+    def isFlipped(self):
+        # Top-left origin in logical points — matches Quartz & Vision-mapped RedactionBoxes.
+        return True
+
+    def isOpaque(self):
+        return False
+
+    @objc.python_method
+    def update_state(self, state: OverlayState) -> None:
+        self._state = state
+        self.setNeedsDisplay_(True)
+
+    def drawRect_(self, dirty_rect):
+        bounds = self.bounds()
+        width = float(bounds.size.width)
+        height = float(bounds.size.height)
+
+        # Always clear fully transparent first
+        AppKit.NSColor.clearColor().set()
+        AppKit.NSRectFill(bounds)
+
+        state: OverlayState = self._state
+
+        # Deterministic solid fill mode (used by automated self-capture isolation tests)
+        if state.debug_solid_rgba is not None:
+            r, g, b, a = state.debug_solid_rgba
+            AppKit.NSColor.colorWithCalibratedRed_green_blue_alpha_(r, g, b, a).setFill()
+            AppKit.NSRectFill(bounds)
+            return
+
+        # 1. Fail-closed full-region privacy curtain
+        if state.shield_reason not in (ShieldReason.NONE, ShieldReason.PAUSED):
+            self._draw_privacy_curtain(width, height, state.shield_reason)
+            if state.show_hud:
+                self._draw_hud_pill(width, height, state)
+            return
+
+        # 2. Individual sensitive boxes (word/span or line level)
+        for box in state.boxes:
+            self._draw_redaction_box(box, width, height, state)
+
+        # 3. Compact status pill
+        if state.show_hud:
+            self._draw_hud_pill(width, height, state)
+
+    @objc.python_method
+    def _draw_redaction_box(
+        self,
+        box: RedactionBox,
+        view_w: float,
+        view_h: float,
+        state: OverlayState,
+    ) -> None:
+        r = box.rect.clamped(view_w, view_h)
+        if r.width < 2.0 or r.height < 2.0:
+            return
+
+        ns_rect = NSMakeRect(r.x, r.y, r.width, r.height)
+        accent = CATEGORY_ACCENTS.get(box.category, (0.45, 0.72, 0.96))
+        radius = min(5.0, r.height * 0.28)
+        path = AppKit.NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(ns_rect, radius, radius)
+
+        if state.style == RedactionStyle.MOSAIC and state.source_cg_image is not None:
+            px_rect = local_points_to_cgimage_pixels(
+                r,
+                view_w,
+                view_h,
+                state.source_pixel_width,
+                state.source_pixel_height,
+            )
+            mosaic = make_mosaic_cgimage(
+                state.source_cg_image,
+                px_rect.x,
+                px_rect.y,
+                px_rect.width,
+                px_rect.height,
+            )
+            if mosaic is not None:
+                AppKit.NSGraphicsContext.saveGraphicsState()
+                path.addClip()
+                ctx = AppKit.NSGraphicsContext.currentContext()
+                if ctx is not None:
+                    ctx.setImageInterpolation_(AppKit.NSImageInterpolationNone)
+                ns_img = AppKit.NSImage.alloc().initWithCGImage_size_(
+                    mosaic, NSMakeSize(r.width, r.height)
+                )
+                ns_img.drawInRect_fromRect_operation_fraction_respectFlipped_hints_(
+                    ns_rect,
+                    AppKit.NSZeroRect,
+                    AppKit.NSCompositingOperationSourceOver,
+                    1.0,
+                    True,
+                    None,
+                )
+                # Slight dark glaze so text contrast is totally neutralized
+                _ns_color((0.06, 0.08, 0.12), 0.35).setFill()
+                path.fill()
+                AppKit.NSGraphicsContext.restoreGraphicsState()
+            else:
+                _ns_color((0.06, 0.09, 0.15), 0.98).setFill()
+                path.fill()
+        elif state.style == RedactionStyle.SOLID:
+            _ns_color((0.03, 0.04, 0.06), 1.0).setFill()
+            path.fill()
+        else:
+            # Default FROSTED: opaque slate pill with crisp accent border & subtle hatch sheen
+            _ns_color((0.06, 0.09, 0.14), 0.985).setFill()
+            path.fill()
+
+            # Left accent bar
+            bar_w = min(3.0, r.width * 0.25)
+            bar_rect = NSMakeRect(r.x, r.y, bar_w, r.height)
+            AppKit.NSGraphicsContext.saveGraphicsState()
+            path.addClip()
+            _ns_color(accent, 0.95).setFill()
+            AppKit.NSRectFill(bar_rect)
+            AppKit.NSGraphicsContext.restoreGraphicsState()
+
+        # Subtle outline
+        _ns_color(accent, 0.72).setStroke()
+        path.setLineWidth_(1.0)
+        path.stroke()
+
+        # Micro badge inside or above box when space allows
+        if state.show_badges and r.width >= 36.0 and r.height >= 12.0:
+            label = box.rule_name if len(box.rule_name) <= 10 else box.category.upper()
+            attrs = {
+                AppKit.NSFontAttributeName: AppKit.NSFont.monospacedSystemFontOfSize_weight_(
+                    min(9.5, max(7.5, r.height * 0.52)),
+                    AppKit.NSFontWeightSemibold,
+                ),
+                AppKit.NSForegroundColorAttributeName: _ns_color((0.88, 0.92, 0.98), 0.90),
+            }
+            ns_text = AppKit.NSString.stringWithString_(label)
+            size = ns_text.sizeWithAttributes_(attrs)
+            if size.width + 10.0 <= r.width:
+                tx = r.x + 6.0
+                ty = r.y + (r.height - size.height) * 0.5
+                ns_text.drawAtPoint_withAttributes_(NSMakePoint(tx, ty), attrs)
+
+    @objc.python_method
+    def _draw_privacy_curtain(self, view_w: float, view_h: float, reason: ShieldReason) -> None:
+        # Fully opaque slate-obsidian curtain so zero pixels leak during transitions/panic
+        bg = (0.05, 0.06, 0.09) if reason != ShieldReason.PANIC else (0.08, 0.03, 0.05)
+        accent = (0.30, 0.72, 0.98) if reason != ShieldReason.PANIC else (0.96, 0.30, 0.36)
+
+        _ns_color(bg, 0.985).setFill()
+        AppKit.NSRectFill(NSMakeRect(0, 0, view_w, view_h))
+
+        title, subtitle = SHIELD_NOTICES.get(
+            reason, ("PRIVACY SHIELD ACTIVE", "Local pre-egress protection enabled")
+        )
+        card_w = min(460.0, max(280.0, view_w - 48.0))
+        card_h = 92.0
+        cx = (view_w - card_w) * 0.5
+        cy = (view_h - card_h) * 0.44
+
+        card_rect = NSMakeRect(cx, cy, card_w, card_h)
+        card_path = AppKit.NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+            card_rect, 12.0, 12.0
+        )
+        _ns_color((0.10, 0.12, 0.18), 0.96).setFill()
+        card_path.fill()
+        _ns_color(accent, 0.85).setStroke()
+        card_path.setLineWidth_(1.5)
+        card_path.stroke()
+
+        title_attrs = {
+            AppKit.NSFontAttributeName: AppKit.NSFont.systemFontOfSize_weight_(
+                15.0, AppKit.NSFontWeightBold
+            ),
+            AppKit.NSForegroundColorAttributeName: AppKit.NSColor.whiteColor(),
+        }
+        sub_attrs = {
+            AppKit.NSFontAttributeName: AppKit.NSFont.systemFontOfSize_weight_(
+                12.0, AppKit.NSFontWeightRegular
+            ),
+            AppKit.NSForegroundColorAttributeName: _ns_color((0.76, 0.81, 0.88), 0.95),
+        }
+        ns_title = AppKit.NSString.stringWithString_(title)
+        ns_sub = AppKit.NSString.stringWithString_(subtitle)
+        t_size = ns_title.sizeWithAttributes_(title_attrs)
+        s_size = ns_sub.sizeWithAttributes_(sub_attrs)
+        ns_title.drawAtPoint_withAttributes_(
+            NSMakePoint(cx + (card_w - t_size.width) * 0.5, cy + 20.0), title_attrs
+        )
+        ns_sub.drawAtPoint_withAttributes_(
+            NSMakePoint(cx + (card_w - s_size.width) * 0.5, cy + 50.0), sub_attrs
+        )
+
+    @objc.python_method
+    def _draw_hud_pill(self, view_w: float, view_h: float, state: OverlayState) -> None:
+        if view_w < 220 or view_h < 60:
+            return
+
+        tel = state.telemetry
+        if state.shield_reason == ShieldReason.PANIC:
+            dot_rgb = (0.98, 0.30, 0.36)
+            status_txt = "PANIC CURTAIN"
+        elif state.shield_reason == ShieldReason.PAUSED:
+            dot_rgb = (0.62, 0.66, 0.72)
+            status_txt = "PAUSED"
+        elif state.shield_reason != ShieldReason.NONE:
+            dot_rgb = (0.34, 0.76, 0.98)
+            status_txt = state.shield_reason.value.upper()
+        else:
+            dot_rgb = (0.28, 0.88, 0.56)
+            status_txt = "SHIELD ON"
+
+        label = (
+            f"  {status_txt} · {len(state.boxes)} masked · "
+            f"{tel.ocr_ms:.0f}ms · local-only"
+        )
+        attrs = {
+            AppKit.NSFontAttributeName: AppKit.NSFont.monospacedSystemFontOfSize_weight_(
+                10.5, AppKit.NSFontWeightMedium
+            ),
+            AppKit.NSForegroundColorAttributeName: _ns_color((0.92, 0.95, 0.99), 0.95),
+        }
+        ns_label = AppKit.NSString.stringWithString_(label)
+        txt_size = ns_label.sizeWithAttributes_(attrs)
+        pill_w = txt_size.width + 26.0
+        pill_h = 24.0
+        px = max(12.0, view_w - pill_w - 14.0)
+        py = 12.0
+
+        pill_rect = NSMakeRect(px, py, pill_w, pill_h)
+        pill_path = AppKit.NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+            pill_rect, 12.0, 12.0
+        )
+        _ns_color((0.06, 0.08, 0.12), 0.84).setFill()
+        pill_path.fill()
+        _ns_color((0.35, 0.42, 0.52), 0.65).setStroke()
+        pill_path.setLineWidth_(1.0)
+        pill_path.stroke()
+
+        dot_path = AppKit.NSBezierPath.bezierPathWithOvalInRect_(
+            NSMakeRect(px + 9.0, py + (pill_h - 7.0) * 0.5, 7.0, 7.0)
+        )
+        _ns_color(dot_rgb, 1.0).setFill()
+        dot_path.fill()
+
+        ns_label.drawAtPoint_withAttributes_(
+            NSMakePoint(px + 16.0, py + (pill_h - txt_size.height) * 0.5), attrs
+        )

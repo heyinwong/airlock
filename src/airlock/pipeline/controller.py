@@ -1,0 +1,384 @@
+"""Real-time ShieldController coordinating capture, adaptive OCR, fail-closed, and overlay."""
+
+from __future__ import annotations
+
+import queue
+import threading
+import time
+from typing import Any
+
+from airlock.capture.base import (
+    CaptureBackend,
+    CapturedFrame,
+    cgimage_to_gray_thumbnail,
+    compute_motion_score,
+)
+from airlock.capture.quartz_capture import QuartzBelowWindowCapture
+from airlock.input.typing_monitor import TypingActivityMonitor
+from airlock.ocr.apple_vision import AppleVisionOCR
+from airlock.overlay.renderer import OverlayState
+from airlock.pipeline.logger import OcrTimingLogger, SanitizedAuditLogger
+from airlock.privacy.engine import PrivacyEngine
+from airlock.types import (
+    FrameTelemetry,
+    PrecisionMode,
+    Rect,
+    RedactionBox,
+    RedactionStyle,
+    ShieldReason,
+)
+
+
+class ShieldController:
+    """Thread-safe orchestrator for Airlock.
+
+    Main-thread methods (``tick_ui``, ``toggle_panic``, ``set_active``, ``set_region``)
+    interact safely with ``ClickThroughOverlayWindow``. Heavy Apple Vision OCR and
+    privacy scanning run asynchronously on a dedicated daemon worker thread.
+    """
+
+    def __init__(
+        self,
+        overlay: Any,  # ClickThroughOverlayWindow or mock in tests
+        capture_backend: CaptureBackend | None = None,
+        ocr_engine: AppleVisionOCR | None = None,
+        privacy_engine: PrivacyEngine | None = None,
+        typing_monitor: TypingActivityMonitor | None = None,
+        audit_logger: SanitizedAuditLogger | None = None,
+        timing_logger: OcrTimingLogger | None = None,
+        motion_threshold: float = 3.2,
+        static_diff_threshold: float = 0.08,
+        static_heartbeat_seconds: float = 1.2,
+        motion_hold_seconds: float = 0.45,
+        stale_lag_frames: int = 16,
+    ) -> None:
+        self.overlay = overlay
+        self.capture = capture_backend or QuartzBelowWindowCapture(best_resolution=True)
+        self.ocr = ocr_engine or AppleVisionOCR(accurate=True, uses_language_correction=True)
+        self.privacy = privacy_engine or PrivacyEngine(profile="developer")
+        self.typing_monitor = typing_monitor or TypingActivityMonitor(hold_seconds=1.2)
+        self.audit_logger = audit_logger or SanitizedAuditLogger(enabled=True)
+        self.timing_logger = timing_logger or OcrTimingLogger(enabled=True)
+
+        self.motion_threshold = motion_threshold
+        self.static_diff_threshold = static_diff_threshold
+        self.static_heartbeat_seconds = static_heartbeat_seconds
+        self.motion_hold_seconds = motion_hold_seconds
+        self.stale_lag_frames = stale_lag_frames
+
+        # User-togglable runtime flags
+        self.active: bool = False
+        self.panic_active: bool = False
+        self.motion_shield_enabled: bool = True
+        self.typing_shield_enabled: bool = False
+        self.style: RedactionStyle = RedactionStyle(
+            self.privacy.settings.get("redaction_style", RedactionStyle.FROSTED.value)
+        )
+        self.show_badges: bool = bool(self.privacy.settings.get("show_badges", True))
+        self.show_hud: bool = bool(self.privacy.settings.get("show_hud", True))
+
+        # Internal state
+        self._frame_id: int = 0
+        self._last_motion_frame_id: int = 0
+        self._motion_shield_until: float = 0.0
+        self._last_ocr_submit_at: float = 0.0
+        self._prev_thumb = None
+        self._latest_frame: CapturedFrame | None = None
+        self._telemetry = FrameTelemetry(capture_backend=self.capture.name)
+
+        self._ocr_queue: queue.Queue[tuple[int, CapturedFrame] | None] = queue.Queue(maxsize=1)
+        self._results_lock = threading.Lock()
+        self._ocr_result: dict[str, Any] = {
+            "frame_id": 0,
+            "boxes": [],
+            "ocr_ms": 0.0,
+            "analysis_ms": 0.0,
+            "line_count": 0,
+            "error": None,
+        }
+        self._stop_event = threading.Event()
+        self._worker_thread: threading.Thread | None = None
+
+    @property
+    def telemetry(self) -> FrameTelemetry:
+        return self._telemetry
+
+    def start_worker(self) -> None:
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._worker_thread = threading.Thread(
+            target=self._ocr_worker_loop, name="airlock-ocr-worker", daemon=True
+        )
+        self._worker_thread.start()
+
+    def stop(self) -> None:
+        self.active = False
+        self.panic_active = False
+        self._stop_event.set()
+        try:
+            self._ocr_queue.put_nowait(None)
+        except queue.Full:
+            try:
+                self._ocr_queue.get_nowait()
+                self._ocr_queue.put_nowait(None)
+            except Exception:
+                pass
+        if self.overlay is not None:
+            self.overlay.hide()
+
+    def set_active(self, enabled: bool) -> None:
+        self.active = bool(enabled)
+        if self.active:
+            self.start_worker()
+            self._prev_thumb = None
+            with self._results_lock:
+                self._ocr_result["frame_id"] = 0
+                self._ocr_result["boxes"] = []
+                self._ocr_result["error"] = None
+            self.privacy.clear_temporal_cache()
+            self.overlay.show()
+            if self.typing_shield_enabled:
+                self.typing_monitor.start()
+            # Paint fail-closed warmup immediately before first OCR completes
+            self.tick_ui()
+        else:
+            self.privacy.clear_temporal_cache()
+            if not self.panic_active:
+                self.overlay.hide()
+            else:
+                self._paint_panic_immediately()
+
+    def toggle_active(self) -> bool:
+        self.set_active(not self.active)
+        return self.active
+
+    def set_panic(self, enabled: bool) -> None:
+        self.panic_active = bool(enabled)
+        if self.panic_active:
+            self.overlay.show()
+            self._paint_panic_immediately()
+        else:
+            if self.active:
+                self.tick_ui()
+            else:
+                self.overlay.hide()
+
+    def toggle_panic(self) -> bool:
+        self.set_panic(not self.panic_active)
+        return self.panic_active
+
+    def set_region(self, quartz_rect: Rect) -> None:
+        self.overlay.set_region(quartz_rect)
+        self._prev_thumb = None
+        self.privacy.clear_temporal_cache()
+        with self._results_lock:
+            self._ocr_result["frame_id"] = 0
+            self._ocr_result["boxes"] = []
+        if self.active or self.panic_active:
+            self.tick_ui()
+
+    def set_style(self, style: RedactionStyle) -> None:
+        self.style = style
+        self.privacy.settings["redaction_style"] = style.value
+        if self.active:
+            self.tick_ui()
+
+    def set_precision_mode(self, mode: PrecisionMode) -> None:
+        self.privacy.set_precision_mode(mode)
+        self.privacy.clear_temporal_cache()
+        self._last_ocr_submit_at = 0.0  # force immediate re-scan
+
+    def set_typing_shield(self, enabled: bool) -> None:
+        self.typing_shield_enabled = bool(enabled)
+        if enabled:
+            self.typing_monitor.start()
+
+    def force_rescan(self) -> None:
+        self.privacy.clear_temporal_cache()
+        self._last_ocr_submit_at = 0.0
+
+    def _paint_panic_immediately(self) -> None:
+        self._telemetry.shield_reason = ShieldReason.PANIC
+        self.overlay.update_state(
+            OverlayState(
+                boxes=[],
+                style=self.style,
+                shield_reason=ShieldReason.PANIC,
+                show_badges=self.show_badges,
+                show_hud=self.show_hud,
+                telemetry=self._telemetry,
+            )
+        )
+
+    def _submit_latest_frame(self, frame_id: int, frame: CapturedFrame) -> None:
+        if self._ocr_queue.full():
+            try:
+                self._ocr_queue.get_nowait()
+            except queue.Empty:
+                pass
+        try:
+            self._ocr_queue.put_nowait((frame_id, frame))
+        except queue.Full:
+            pass
+
+    def _ocr_worker_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                item = self._ocr_queue.get(timeout=0.25)
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+
+            frame_id, frame = item
+            try:
+                t0 = time.perf_counter()
+                lines = self.ocr.recognize_cgimage(
+                    frame.cg_image,
+                    logical_width=frame.logical_width,
+                    logical_height=frame.logical_height,
+                    frame_id=frame_id,
+                )
+                ocr_ms = (time.perf_counter() - t0) * 1000.0
+
+                t1 = time.perf_counter()
+                boxes, stats = self.privacy.scan_lines(
+                    lines,
+                    region_width=frame.logical_width,
+                    region_height=frame.logical_height,
+                )
+                analysis_ms = (time.perf_counter() - t1) * 1000.0
+
+                with self._results_lock:
+                    self._ocr_result = {
+                        "frame_id": frame_id,
+                        "boxes": boxes,
+                        "ocr_ms": ocr_ms,
+                        "analysis_ms": analysis_ms,
+                        "line_count": stats.get("line_count", len(lines)),
+                        "error": None,
+                    }
+                self.audit_logger.log_boxes(frame_id, boxes)
+            except Exception as exc:
+                with self._results_lock:
+                    self._ocr_result["frame_id"] = frame_id
+                    self._ocr_result["boxes"] = []
+                    self._ocr_result["error"] = str(exc)
+
+    def tick_ui(self) -> FrameTelemetry:
+        """Main-thread periodic tick (call at ~15–20 Hz via NSTimer)."""
+        now = time.time()
+
+        if self.panic_active:
+            self._paint_panic_immediately()
+            return self._telemetry
+
+        if not self.active:
+            self._telemetry.shield_reason = ShieldReason.PAUSED
+            self._telemetry.active_box_count = 0
+            return self._telemetry
+
+        t_cap = time.perf_counter()
+        frame = self.capture.grab(
+            self.overlay.quartz_rect,
+            exclude_window_id=self.overlay.window_number,
+        )
+        capture_ms = (time.perf_counter() - t_cap) * 1000.0
+
+        motion_score = 0.0
+        if frame is not None:
+            self._frame_id += 1
+            self._latest_frame = frame
+            thumb = cgimage_to_gray_thumbnail(frame.cg_image)
+            motion_score = compute_motion_score(self._prev_thumb, thumb)
+            self._prev_thumb = thumb
+
+            if self.motion_shield_enabled and motion_score > self.motion_threshold:
+                self._last_motion_frame_id = self._frame_id
+                self._motion_shield_until = now + self.motion_hold_seconds
+
+            # Adaptive OCR submission: scan immediately on visual change or first frame,
+            # otherwise throttle to heartbeat interval when screen is completely static.
+            with self._results_lock:
+                last_ocr_fid = int(self._ocr_result["frame_id"])
+            needs_scan = (
+                last_ocr_fid == 0
+                or motion_score >= self.static_diff_threshold
+                or (now - self._last_ocr_submit_at) >= self.static_heartbeat_seconds
+            )
+            if needs_scan:
+                self._submit_latest_frame(self._frame_id, frame)
+                self._last_ocr_submit_at = now
+
+        with self._results_lock:
+            ocr_fid = int(self._ocr_result["frame_id"])
+            boxes: list[RedactionBox] = list(self._ocr_result["boxes"])
+            ocr_ms = float(self._ocr_result["ocr_ms"])
+            analysis_ms = float(self._ocr_result["analysis_ms"])
+            line_count = int(self._ocr_result["line_count"])
+            ocr_error = self._ocr_result["error"]
+
+        lag = self._frame_id - ocr_fid
+        ocr_warming = ocr_fid == 0
+        ocr_stale = (
+            self.motion_shield_enabled
+            and lag > self.stale_lag_frames
+            and ocr_fid < self._last_motion_frame_id
+        )
+        motion_active = self.motion_shield_enabled and now < self._motion_shield_until
+        typing_active = self.typing_shield_enabled and self.typing_monitor.is_active(now)
+
+        if ocr_error:
+            reason = ShieldReason.OCR_ERROR
+        elif ocr_warming:
+            reason = ShieldReason.WARMUP
+        elif typing_active:
+            reason = ShieldReason.TYPING
+        elif ocr_stale:
+            reason = ShieldReason.SYNC_LAG
+        elif motion_active:
+            reason = ShieldReason.MOTION
+        else:
+            reason = ShieldReason.NONE
+
+        self._telemetry = FrameTelemetry(
+            frame_id=self._frame_id,
+            ocr_frame_id=ocr_fid,
+            capture_ms=capture_ms,
+            ocr_ms=ocr_ms,
+            analysis_ms=analysis_ms,
+            motion_score=motion_score,
+            active_box_count=len(boxes),
+            line_count=line_count,
+            shield_reason=reason,
+            capture_backend=self.capture.name,
+            error=ocr_error,
+        )
+
+        # Pass below-window CGImage only when MOSAIC style needs live pixelated crops
+        src_img = (
+            self._latest_frame.cg_image
+            if (self.style == RedactionStyle.MOSAIC and self._latest_frame is not None)
+            else None
+        )
+        src_w = self._latest_frame.pixel_width if self._latest_frame is not None else 0
+        src_h = self._latest_frame.pixel_height if self._latest_frame is not None else 0
+
+        self.overlay.update_state(
+            OverlayState(
+                boxes=[] if reason != ShieldReason.NONE else boxes,
+                style=self.style,
+                shield_reason=reason,
+                show_badges=self.show_badges,
+                show_hud=self.show_hud,
+                source_cg_image=src_img,
+                source_pixel_width=src_w,
+                source_pixel_height=src_h,
+                telemetry=self._telemetry,
+            )
+        )
+        if ocr_fid > 0 and self._frame_id % 20 == 0:
+            self.timing_logger.log(self._telemetry)
+
+        return self._telemetry

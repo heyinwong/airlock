@@ -1,0 +1,97 @@
+{
+  "text_corpus_40": {
+    "files": 40,
+    "total_lines": 491,
+    "line_exact_rate": 0.8941,
+    "category_precision": 1.0,
+    "category_recall": 0.8782,
+    "micro_f1": 0.9352,
+    "fp_lines": 0,
+    "fn_lines": 52,
+    "total_elapsed_ms": 17.4,
+    "ms_per_line": 0.0354
+  },
+  "modern_rules": {
+    "total_cases": 35,
+    "tp": 23,
+    "tn": 12,
+    "fp": 0,
+    "fn": 0,
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1": 1.0,
+    "errors": []
+  },
+  "styled_snapshots_240": {
+    "snapshots_analyzed": 240,
+    "total_lines": 2946,
+    "avg_ocr_ms": 153.3,
+    "warm_avg_ocr_ms": 152.5,
+    "p50_ocr_ms": 157.6,
+    "p90_ocr_ms": 191.4,
+    "p95_ocr_ms": 198.9,
+    "effective_ocr_fps_avg": 6.52,
+    "effective_ocr_fps_p95": 5.03,
+    "analysis_p95_ms": 1.25,
+    "sensitive_ocr_coverage": 0.884,
+    "line_exact_rate": 0.717,
+    "fp_lines": 29,
+    "fn_lines": 827,
+    "line_level_area_px": 7047513.5,
+    "span_level_area_px": 3882233.2,
+    "redacted_area_reduction_pct": 44.9,
+    "per_style": {
+      "baseline_14_dark_on_white": {
+        "ocr_coverage": 1.0,
+        "precision": 1.0,
+        "recall": 0.876,
+        "f1": 0.934
+      },
+      "dark_mode_14": {
+        "ocr_coverage": 1.0,
+        "precision": 0.997,
+        "recall": 0.831,
+        "f1": 0.907
+      },
+      "highlighted_12": {
+        "ocr_coverage": 1.0,
+        "precision": 1.0,
+        "recall": 0.871,
+        "f1": 0.931
+      },
+      "large_20_bold_blue": {
+        "ocr_coverage": 1.0,
+        "precision": 1.0,
+        "recall": 0.874,
+        "f1": 0.932
+      },
+      "small_10_gray_on_white": {
+        "ocr_coverage": 0.927,
+        "precision": 1.0,
+        "recall": 0.548,
+        "f1": 0.708
+      },
+      "tiny_8_low_contrast": {
+        "ocr_coverage": 0.375,
+        "precision": 1.0,
+        "recall": 0.117,
+        "f1": 0.21
+      }
+    }
+  },
+  "video_replay_240": {
+    "frames_sampled": 240,
+    "avg_ocr_ms": 151.5,
+    "warm_avg_ocr_ms": 151.4,
+    "p50_ocr_ms": 156.2,
+    "p95_ocr_ms": 195.4,
+    "effective_ocr_fps_avg": 6.6,
+    "effective_ocr_fps_p95": 5.12,
+    "analysis_p95_ms": 1.18,
+    "sensitive_ocr_coverage": 0.884,
+    "line_exact_rate": 0.714,
+    "fp_lines": 37,
+    "fn_lines": 829,
+    "redacted_area_reduction_pct": 45.1
+  }
+}

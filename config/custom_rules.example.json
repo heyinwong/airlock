@@ -1,0 +1,11 @@
+{
+  "custom_patterns": [
+    {
+      "rule_name": "PROJECT_CODENAME",
+      "category": "Custom",
+      "description": "Example custom regex masking an internal project codename.",
+      "regex": "\\bProject\\s+(?P<secret>Apollo|Obsidian|Kestrel)\\b",
+      "confidence": 0.96
+    }
+  ]
+}
