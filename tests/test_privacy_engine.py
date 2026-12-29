@@ -156,3 +156,88 @@ def test_ocr_homoglyph_folding_preserves_exact_span_offsets():
     assert s.end == len(text)
 
 
+def test_bank_account_number_does_not_swallow_label_word():
+    engine = PrivacyEngine(profile="developer", use_semantic_model=False)
+    spans = engine.detect_spans_in_text("Bank account number: 1029384756")
+    assert len(spans) == 1
+    assert spans[0].rule_name == "BANK_ACCOUNT"
+    assert spans[0].matched_text == "1029384756"
+    # Safe prose with no digits must not trigger
+    assert not engine.detect_spans_in_text("Bank account details are stored safely.")
+
+
+def test_passport_number_masks_value_only():
+    engine = PrivacyEngine(profile="developer", use_semantic_model=False)
+    spans = engine.detect_spans_in_text("Passport number: E12345678")
+    assert len(spans) == 1
+    assert spans[0].rule_name == "ID_DOC"
+    assert spans[0].matched_text == "E12345678"
+
+
+def test_student_number_natural_phrasing():
+    engine = PrivacyEngine(profile="au_personal", use_semantic_model=False)
+    spans = engine.detect_spans_in_text("my student number is 8891060")
+    assert len(spans) == 1
+    assert spans[0].rule_name == "STUDENT_ID"
+    assert spans[0].matched_text == "8891060"
+
+
+def test_semantic_loading_does_not_poison_cache_and_filters_pronouns():
+    class _FakeSemantic:
+        enabled = True
+        installed = True
+        status = "loading"
+        model = None
+        ready = False
+
+        def predict(self, texts, enabled_categories, threshold=0.5, block_on_load=False):
+            if not self.ready:
+                return None  # Still loading asynchronously
+            out = []
+            for t in texts:
+                ents = []
+                if "north sydney" in t:
+                    ents.append(
+                        {
+                            "label": "person name",
+                            "category": "PII",
+                            "text": "I",
+                            "score": 0.94,
+                            "start": 0,
+                            "end": 1,
+                        }
+                    )
+                    pos = t.index("north sydney")
+                    ents.append(
+                        {
+                            "label": "home address",
+                            "category": "Location",
+                            "text": "north sydney",
+                            "score": 0.99,
+                            "start": pos,
+                            "end": pos + len("north sydney"),
+                        }
+                    )
+                out.append(ents)
+            return out
+
+    engine = PrivacyEngine(profile="developer", use_semantic_model=False, semantic_min_interval_seconds=0.0)
+    fake = _FakeSemantic()
+    engine.semantic_detector = fake
+
+    # 1. While model is loading (predict returns None), cache MUST remain empty
+    first = engine.analyze_text_lines(["I live in north sydney"])
+    assert first == [[]]
+    assert engine.semantic_cache == {}
+
+    # 2. Once model finishes loading, pronoun "I" is filtered and "north sydney" is masked
+    fake.ready = True
+    fake.status = "ready"
+    fake.model = object()
+    second = engine.analyze_text_lines(["I live in north sydney"])
+    assert len(second[0]) == 1
+    assert second[0][0].rule_name == "NLP:LOCATION"
+    assert second[0][0].matched_text == "north sydney"
+
+
+

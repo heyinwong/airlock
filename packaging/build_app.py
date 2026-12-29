@@ -1,12 +1,18 @@
 """Build standalone macOS Airlock.app bundle and drag-to-Applications DMG installer.
 
 Usage:
+    # Light standalone build (~20 MB DMG, zero PyTorch):
     uv run --with pyinstaller python packaging/build_app.py
+
+    # Full local build with built-in GLiNER2 semantic NLP runtime:
+    uv run --extra nlp --with pyinstaller python packaging/build_app.py --with-nlp
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
+import os
 import plistlib
 import shutil
 import subprocess
@@ -91,8 +97,13 @@ def patch_info_plist(app_path: Path) -> None:
         plistlib.dump(info, fh)
 
 
-def build_app_and_dmg() -> tuple[Path, Path]:
-    build_dir = REPO_ROOT / "build" / "pyinstaller"
+def build_app_and_dmg(
+    *,
+    with_nlp: bool = False,
+    sign_identity: str = "-",
+    create_dmg: bool = True,
+) -> tuple[Path, Path | None]:
+    build_dir = REPO_ROOT / "build" / ("pyinstaller-nlp" if with_nlp else "pyinstaller")
     dist_dir = REPO_ROOT / "dist"
     shutil.rmtree(build_dir, ignore_errors=True)
     shutil.rmtree(dist_dir / "Airlock.app", ignore_errors=True)
@@ -102,9 +113,6 @@ def build_app_and_dmg() -> tuple[Path, Path]:
     generate_app_icon_icns(icns_path)
 
     excludes = [
-        "torch",
-        "transformers",
-        "gliner2",
         "matplotlib",
         "cv2",
         "scipy",
@@ -113,9 +121,25 @@ def build_app_and_dmg() -> tuple[Path, Path]:
         "_tkinter",
         "IPython",
         "pytest",
-        "setuptools",
         "pip",
+        "onnxruntime",
+        "tensorflow",
+        "flax",
+        "jax",
     ]
+    if not with_nlp:
+        excludes.extend(
+            [
+                "torch",
+                "transformers",
+                "gliner2",
+                "setuptools",
+                "torch.testing",
+                "torch.distributed",
+                "torch.utils.tensorboard",
+            ]
+        )
+
     cmd = [
         sys.executable,
         "-m",
@@ -154,8 +178,45 @@ def build_app_and_dmg() -> tuple[Path, Path]:
     ):
         cmd.extend(["--hidden-import", hidden])
 
+    if with_nlp:
+        for pkg in ("gliner2", "tokenizers", "safetensors", "kernels"):
+            cmd.extend(["--collect-all", pkg])
+        for meta_pkg in (
+            "torch",
+            "transformers",
+            "gliner2",
+            "huggingface-hub",
+            "hf-xet",
+            "kernels",
+            "tokenizers",
+            "safetensors",
+            "regex",
+            "tqdm",
+            "requests",
+            "certifi",
+            "filelock",
+            "packaging",
+            "pyyaml",
+            "numpy",
+            "pydantic",
+        ):
+            cmd.extend(["--copy-metadata", meta_pkg])
+        for hidden_nlp in (
+            "torch",
+            "transformers",
+            "transformers.models.deberta_v2",
+            "transformers.models.deberta_v2.modeling_deberta_v2",
+            "transformers.models.deberta_v2.tokenization_deberta_v2",
+            "transformers.models.deberta_v2.tokenization_deberta_v2_fast",
+            "transformers.models.deberta_v2.configuration_deberta_v2",
+            "huggingface_hub",
+            "regex",
+        ):
+            cmd.extend(["--hidden-import", hidden_nlp])
+
     cmd.append(str(REPO_ROOT / "packaging" / "app_entry.py"))
-    print("Running PyInstaller...")
+    mode_lbl = "FULL (+GLiNER2 NLP)" if with_nlp else "LIGHT (Core Apple Vision)"
+    print(f"Running PyInstaller [{mode_lbl}]...")
     subprocess.run(cmd, check=True)
 
     app_path = dist_dir / "Airlock.app"
@@ -164,9 +225,9 @@ def build_app_and_dmg() -> tuple[Path, Path]:
 
     patch_info_plist(app_path)
 
-    # Ad-hoc codesign for Apple Silicon local execution
+    print(f"Signing {app_path.name} with identity: {sign_identity!r}...")
     subprocess.run(
-        ["codesign", "--force", "--deep", "--sign", "-", str(app_path)],
+        ["codesign", "--force", "--deep", "--sign", sign_identity, str(app_path)],
         check=True,
     )
 
@@ -174,43 +235,75 @@ def build_app_and_dmg() -> tuple[Path, Path]:
     bin_path = app_path / "Contents" / "MacOS" / "Airlock"
     print("Smoke-testing standalone Airlock.app binary...")
     subprocess.run([str(bin_path), "--check-permissions"], check=True)
-    subprocess.run([str(bin_path), "--self-test"], check=True)
+    test_cmd = [str(bin_path), "--self-test"]
+    if with_nlp:
+        test_cmd.append("--nlp")
+    subprocess.run(test_cmd, check=True)
 
-    # Package drag-to-Applications DMG
-    dmg_path = dist_dir / f"Airlock-{__version__}-arm64.dmg"
-    if dmg_path.exists():
-        dmg_path.unlink()
+    dmg_path: Path | None = None
+    if create_dmg:
+        suffix = "-nlp-arm64" if with_nlp else "-arm64"
+        dmg_path = dist_dir / f"Airlock-{__version__}{suffix}.dmg"
+        if dmg_path.exists():
+            dmg_path.unlink()
 
-    with tempfile.TemporaryDirectory() as staging:
-        stage = Path(staging)
-        shutil.copytree(app_path, stage / "Airlock.app", symlinks=True)
-        (stage / "Applications").symlink_to("/Applications")
-        subprocess.run(
-            [
-                "hdiutil",
-                "create",
-                "-volname",
-                f"Airlock {__version__}",
-                "-srcfolder",
-                str(stage),
-                "-ov",
-                "-format",
-                "UDZO",
-                str(dmg_path),
-            ],
-            check=True,
-        )
+        with tempfile.TemporaryDirectory() as staging:
+            stage = Path(staging)
+            shutil.copytree(app_path, stage / "Airlock.app", symlinks=True)
+            (stage / "Applications").symlink_to("/Applications")
+            subprocess.run(
+                [
+                    "hdiutil",
+                    "create",
+                    "-volname",
+                    f"Airlock {__version__}",
+                    "-srcfolder",
+                    str(stage),
+                    "-ov",
+                    "-format",
+                    "UDZO",
+                    str(dmg_path),
+                ],
+                check=True,
+            )
 
-    sha256 = hashlib.sha256(dmg_path.read_bytes()).hexdigest()
-    sha_file = dist_dir / f"Airlock-{__version__}-arm64.dmg.sha256"
-    sha_file.write_text(f"{sha256}  {dmg_path.name}\n", encoding="utf-8")
+        sha256 = hashlib.sha256(dmg_path.read_bytes()).hexdigest()
+        sha_file = dist_dir / f"{dmg_path.name}.sha256"
+        sha_file.write_text(f"{sha256}  {dmg_path.name}\n", encoding="utf-8")
 
-    size_mb = dmg_path.stat().st_size / (1024 * 1024)
+        size_mb = dmg_path.stat().st_size / (1024 * 1024)
+        print(f"Built DMG installer  : {dmg_path} ({size_mb:.1f} MB)")
+        print(f"SHA256               : {sha256}")
+
     print(f"Built standalone app : {app_path}")
-    print(f"Built DMG installer  : {dmg_path} ({size_mb:.1f} MB)")
-    print(f"SHA256               : {sha256}")
     return app_path, dmg_path
 
 
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Build standalone Airlock.app and DMG installer.")
+    parser.add_argument(
+        "--with-nlp",
+        action="store_true",
+        help="Bundle local GLiNER2 + PyTorch runtime inside Airlock.app for one-click NLP toggle.",
+    )
+    parser.add_argument(
+        "--sign-identity",
+        default=os.getenv("AIRLOCK_CODESIGN_IDENTITY", "-"),
+        help="macOS codesign identity (default: AIRLOCK_CODESIGN_IDENTITY env or '-' ad-hoc).",
+    )
+    parser.add_argument(
+        "--no-dmg",
+        action="store_true",
+        help="Skip building the .dmg installer (build Airlock.app only).",
+    )
+    args = parser.parse_args()
+    build_app_and_dmg(
+        with_nlp=args.with_nlp,
+        sign_identity=args.sign_identity,
+        create_dmg=not args.no_dmg,
+    )
+    return 0
+
+
 if __name__ == "__main__":
-    build_app_and_dmg()
+    raise SystemExit(main())

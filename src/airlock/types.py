@@ -166,4 +166,6 @@ class FrameTelemetry:
     line_count: int = 0
     shield_reason: ShieldReason = ShieldReason.NONE
     capture_backend: str = "quartz_below_window"
+    nlp_status: str = "off"  # "off" | "loading" | "ready" | "unavailable" | "error"
+    nlp_box_count: int = 0
     error: str | None = None

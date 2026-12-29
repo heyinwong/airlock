@@ -48,6 +48,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Redaction granularity (default: span).",
     )
     parser.add_argument(
+        "--nlp",
+        action="store_true",
+        help="Enable optional local GLiNER2 contextual NLP engine (free-form PII & business text).",
+    )
+    parser.add_argument(
         "--custom-rules",
         default=None,
         help="Optional path to custom_rules.json.",
@@ -97,13 +102,13 @@ def _cmd_check_permissions() -> int:
     return 0
 
 
-def _cmd_self_test() -> int:
+def _cmd_self_test(enable_nlp: bool = False) -> int:
     from PIL import Image, ImageDraw, ImageFont
 
     from airlock.ocr.apple_vision import AppleVisionOCR
     from airlock.privacy.engine import PrivacyEngine
 
-    img = Image.new("RGB", (960, 180), color=(255, 255, 255))
+    img = Image.new("RGB", (960, 240), color=(255, 255, 255))
     draw = ImageDraw.Draw(img)
     try:
         font = ImageFont.truetype("/System/Library/Fonts/Menlo.ttc", 24)
@@ -111,6 +116,7 @@ def _cmd_self_test() -> int:
         font = ImageFont.load_default()
     draw.text((24, 30), "OPENAI_API_KEY=sk-proj-AbCdEf1234567890XyZ987654", fill=(10, 15, 25), font=font)
     draw.text((24, 96), "Contact alice@example.com or Visa 4532 0151 1283 0366", fill=(10, 15, 25), font=font)
+    draw.text((24, 162), "my name is Jordan Taylor and I live in north sydney", fill=(10, 15, 25), font=font)
 
     t0 = time.perf_counter()
     ocr = AppleVisionOCR(accurate=True, uses_language_correction=False)
@@ -118,8 +124,12 @@ def _cmd_self_test() -> int:
     ocr_ms = (time.perf_counter() - t0) * 1000.0
 
     t1 = time.perf_counter()
-    engine = PrivacyEngine(profile="developer", use_semantic_model=False)
-    boxes, _ = engine.scan_lines(lines, region_width=960, region_height=180, use_temporal=False)
+    engine = PrivacyEngine(
+        profile="developer",
+        use_semantic_model=enable_nlp,
+        semantic_block_on_load=enable_nlp,
+    )
+    boxes, stats = engine.scan_lines(lines, region_width=960, region_height=240, use_temporal=False)
     scan_ms = (time.perf_counter() - t1) * 1000.0
 
     cap = QuartzBelowWindowCapture()
@@ -132,13 +142,16 @@ def _cmd_self_test() -> int:
     print(f"Self-Test Summary (Airlock v{__version__}):")
     print(f"  Quartz Capture   : {'OK' if cap_ok else 'FAILED'}")
     print(f"  Apple Vision OCR : {len(lines)} lines in {ocr_ms:.1f} ms")
-    print(f"  Privacy Scanner  : {len(boxes)} span boxes in {scan_ms:.2f} ms")
+    print(f"  Privacy Scanner  : {len(boxes)} span boxes in {scan_ms:.2f} ms (nlp={stats.get('nlp_status')})")
+    if engine.semantic_detector.model_error:
+        print(f"  NLP Error        : {engine.semantic_detector.model_error}")
     for b in boxes:
         print(
             f"    - [{b.category}/{b.rule_name}] preview={b.masked_preview} "
             f"span={b.is_span_level} rect=({b.rect.x:.0f},{b.rect.y:.0f},{b.rect.width:.0f}x{b.rect.height:.0f})"
         )
-    return 0 if (cap_ok and len(boxes) >= 3) else 1
+    nlp_ok = (not enable_nlp) or (stats.get("nlp_span_count", 0) >= 1)
+    return 0 if (cap_ok and len(boxes) >= 3 and nlp_ok) else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -150,7 +163,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.check_permissions:
         return _cmd_check_permissions()
     if args.self_test:
-        return _cmd_self_test()
+        return _cmd_self_test(enable_nlp=args.nlp)
 
     from airlock.menubar.app import run_menubar_app
 
@@ -159,6 +172,7 @@ def main(argv: list[str] | None = None) -> int:
         profile=args.profile,
         style=args.style,
         precision=args.precision,
+        enable_nlp=args.nlp,
         custom_rules_path=args.custom_rules,
     )
     return 0

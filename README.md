@@ -69,7 +69,7 @@ Traditional blur tools either run *after* pixels already leave your computer or 
    - **AI / Cloud / Dev Secrets**: OpenAI (`sk-proj-`), Anthropic (`sk-ant-`), Google (`AIza`), AWS (`AKIA`/`ASIA`), GitHub (`ghp_`/`github_pat_`), GitLab, Stripe, Slack, HuggingFace, Groq/xAI/OpenRouter/Vercel/Supabase, JWTs, PEM private keys, DB URI passwords, and entropy-checked `.env` secrets (with smart placeholder rejection for `YOUR_API_KEY_HERE`, `${VAR}`, `disabled`).
    - **Official Mathematical Checksums**: ISO **Luhn + IIN prefix** credit cards, **Australian ATO TFN Mod-11**, **Australian Medicare Mod-10**, Australian BSB + bank accounts, and spaced/dashed `+61`/`04xx` Australian phone numbers.
    - **Monospace OCR Homoglyph Shield**: 1:1 length-preserving ASCII folding heals common Menlo/Fira Code slashed-zero (`Ø`/`ø`) and Cyrillic `і` OCR glitches without shifting bounding-box offsets.
-   - **Optional Local Contextual NLP**: Lazy-loaded local GLiNER2 (`uv sync --extra nlp`) keeps default startup fast and memory-light.
+   - **Optional Local Contextual NLP**: Non-blocking background GLiNER2 worker (`uv sync --extra nlp`, or bundled via `--with-nlp`) loads offline from local HuggingFace cache on demand without ever delaying deterministic Regex redactions.
 4. **Native macOS Menu Bar & Instant Panic Curtain**
    - Clean `NSStatusBar` SF Symbol status item with Display / Drag-ROI selector, 3 mask styles (`Frosted Glass`, `Irreversible Pixel Mosaic`, `Solid Blackout`), rule-pack toggles, and one-click macOS permission diagnostics.
    - System-wide **Carbon HIToolbox** hotkeys work across all Spaces **without Accessibility permission**:
@@ -160,8 +160,9 @@ uv run python scripts/open_demo_fixture.py
 ### Optional Extras
 
 ```bash
-# Optional local GLiNER2 contextual NLP detector
+# Optional local GLiNER2 contextual NLP detector (non-blocking background worker)
 uv sync --extra nlp
+uv run airlock --nlp
 
 # Benchmark & chart tools
 uv sync --extra bench
@@ -171,8 +172,11 @@ uv run python benchmarks/run_benchmarks.py
 ### Building the Standalone `.app` & `.dmg` Locally
 
 ```bash
+# Lightweight build (~20 MB DMG, pure Apple Vision + Regex)
 uv run --with pyinstaller python packaging/build_app.py
-# Produces dist/Airlock.app and dist/Airlock-0.1.0-arm64.dmg (+ .sha256)
+
+# Full standalone build with bundled local GLiNER2 NLP toggle
+uv run --extra nlp --with pyinstaller python packaging/build_app.py --with-nlp
 ```
 
 ### Running Tests
@@ -215,6 +219,7 @@ src/airlock/
 │   └── logger.py         # Sanitized local JSONL audit & OCR latency logs
 ├── menubar/
 │   ├── app.py            # Native NSStatusBar Menu Bar app
+│   ├── control_panel.py  # Native dark Control Panel & 1-Click Live Demo window
 │   └── roi_selector.py   # Pure AppKit click-and-drag region selector
 └── cli.py                # `airlock` CLI entry point
 ```

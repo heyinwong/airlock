@@ -254,7 +254,13 @@ def build_builtin_rules(enabled_categories: dict[str, bool]) -> list[RuleSpec]:
     add(
         "Identity",
         "ID_DOC",
-        r"\b(?P<secret>(?:passport(?:\s+(?:number|no\.?))?\s*[:#-]?\s*[A-Z0-9]{6,10}|passport|driver(?:'s)?\s+licen[cs]e|visa\s+grant\s+notice))\b",
+        r"\b(?:passport|driver(?:'s)?\s+licen[cs]e|licen[cs]e)\s*(?:number|no\.?|id)?\s*[:#-]\s*(?P<secret>(?=[A-Z0-9-]*\d)[A-Z0-9-]{5,14})\b",
+        confidence=0.95,
+    )
+    add(
+        "Identity",
+        "ID_DOC",
+        r"\b(?P<secret>(?:passport(?!\s*(?:number|no\.?|id)?\s*[:#-]\s*(?=[A-Z0-9-]*\d))|driver(?:'s)?\s+licen[cs]e(?!\s*(?:number|no\.?|id)?\s*[:#-]\s*(?=[A-Z0-9-]*\d))|visa\s+grant\s+notice))\b",
         confidence=0.90,
         weak_context=True,
     )
@@ -278,7 +284,7 @@ def build_builtin_rules(enabled_categories: dict[str, bool]) -> list[RuleSpec]:
     add(
         "Financial",
         "BANK_ACCOUNT",
-        r"\b(?:account\s+number|bank\s+account|iban)\s*[:#-]?\s*(?P<secret>[A-Z0-9 -]{6,24})\b",
+        r"\b(?:bank\s+account(?:\s+(?:number|no\.?|#))?|account\s+(?:number|no\.?)|iban)\s*[:#-]?\s*(?P<secret>(?=[A-Z0-9 -]*\d)[A-Z0-9][A-Z0-9 -]{5,23})\b",
         confidence=0.95,
     )
     add(
@@ -347,7 +353,7 @@ def build_builtin_rules(enabled_categories: dict[str, bool]) -> list[RuleSpec]:
     add(
         "Education",
         "STUDENT_ID",
-        r"\b(?:student\s*(?:id|number)|uow\s*(?:id|number))\s*[:#-]?\s*(?P<secret>\d{7,8})\b",
+        r"\b(?:student\s*(?:id|number)|uow\s*(?:id|number))(?:\s*[:#-]\s*|\s+is\s+|\s+)(?P<secret>\d{7,8})\b",
         confidence=0.97,
     )
     add(

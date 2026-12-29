@@ -100,6 +100,7 @@ class ShieldController:
         self._telemetry = FrameTelemetry(capture_backend=self.capture.name)
 
         self._ocr_queue: queue.Queue[tuple[int, CapturedFrame] | None] = queue.Queue(maxsize=1)
+        self._nlp_queue: queue.Queue[list[tuple[str, str]] | None] = queue.Queue(maxsize=1)
         self._results_lock = threading.Lock()
         self._ocr_result: dict[str, Any] = {
             "frame_id": 0,
@@ -107,36 +108,44 @@ class ShieldController:
             "ocr_ms": 0.0,
             "analysis_ms": 0.0,
             "line_count": 0,
+            "nlp_box_count": 0,
             "error": None,
         }
         self._stop_event = threading.Event()
         self._worker_thread: threading.Thread | None = None
+        self._nlp_thread: threading.Thread | None = None
+        self.privacy.semantic_detector.on_ready = self._on_nlp_model_ready
 
     @property
     def telemetry(self) -> FrameTelemetry:
         return self._telemetry
 
     def start_worker(self) -> None:
-        if self._worker_thread is not None and self._worker_thread.is_alive():
-            return
         self._stop_event.clear()
-        self._worker_thread = threading.Thread(
-            target=self._ocr_worker_loop, name="airlock-ocr-worker", daemon=True
-        )
-        self._worker_thread.start()
+        if self._worker_thread is None or not self._worker_thread.is_alive():
+            self._worker_thread = threading.Thread(
+                target=self._ocr_worker_loop, name="airlock-ocr-worker", daemon=True
+            )
+            self._worker_thread.start()
+        if self._nlp_thread is None or not self._nlp_thread.is_alive():
+            self._nlp_thread = threading.Thread(
+                target=self._nlp_worker_loop, name="airlock-nlp-worker", daemon=True
+            )
+            self._nlp_thread.start()
 
     def stop(self) -> None:
         self.active = False
         self.panic_active = False
         self._stop_event.set()
-        try:
-            self._ocr_queue.put_nowait(None)
-        except queue.Full:
+        for q in (self._ocr_queue, self._nlp_queue):
             try:
-                self._ocr_queue.get_nowait()
-                self._ocr_queue.put_nowait(None)
-            except Exception:
-                pass
+                q.put_nowait(None)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait(None)
+                except Exception:
+                    pass
         if self.overlay is not None:
             self.overlay.hide()
 
@@ -207,8 +216,21 @@ class ShieldController:
         if enabled:
             self.typing_monitor.start()
 
+    def set_nlp_enabled(self, enabled: bool) -> None:
+        self.privacy.set_nlp_enabled(bool(enabled))
+        if enabled:
+            self.start_worker()
+        else:
+            self.privacy.clear_temporal_cache()
+        self._last_ocr_submit_at = 0.0  # force immediate re-scan
+
+    def _on_nlp_model_ready(self) -> None:
+        # Trigger an immediate re-scan once GLiNER2 finishes loading in the background
+        self._last_ocr_submit_at = 0.0
+
     def force_rescan(self) -> None:
         self.privacy.clear_temporal_cache()
+        self.privacy.clear_semantic_cache()
         self._last_ocr_submit_at = 0.0
 
     def _frontmost_bundle_id(self) -> str | None:
@@ -266,6 +288,40 @@ class ShieldController:
         except queue.Full:
             pass
 
+    def _submit_nlp_candidates(self, candidates: list[tuple[str, str]]) -> None:
+        if not candidates or not self.privacy.semantic_detector.enabled:
+            return
+        if self._nlp_queue.full():
+            try:
+                self._nlp_queue.get_nowait()
+            except queue.Empty:
+                pass
+        try:
+            self._nlp_queue.put_nowait(candidates)
+        except queue.Full:
+            pass
+
+    def _nlp_worker_loop(self) -> None:
+        """Dedicated background worker running local GLiNER2 without ever blocking live OCR/Regex."""
+        while not self._stop_event.is_set():
+            try:
+                candidates = self._nlp_queue.get(timeout=0.3)
+            except queue.Empty:
+                continue
+            if candidates is None:
+                break
+            if not self.privacy.semantic_detector.enabled:
+                continue
+            try:
+                new_spans = self.privacy.analyze_semantic_candidates(
+                    candidates, block_on_load=True
+                )
+                if new_spans > 0:
+                    # Re-scan latest frame immediately so newly discovered NLP masks pop in
+                    self._last_ocr_submit_at = 0.0
+            except Exception:
+                continue
+
     def _ocr_worker_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
@@ -291,8 +347,13 @@ class ShieldController:
                     lines,
                     region_width=frame.logical_width,
                     region_height=frame.logical_height,
+                    allow_semantic_inference=False,
                 )
                 analysis_ms = (time.perf_counter() - t1) * 1000.0
+
+                uncached_sem = stats.get("uncached_semantic_lines") or []
+                if uncached_sem and self.privacy.semantic_detector.enabled:
+                    self._submit_nlp_candidates(uncached_sem)
 
                 with self._results_lock:
                     self._ocr_result = {
@@ -301,6 +362,7 @@ class ShieldController:
                         "ocr_ms": ocr_ms,
                         "analysis_ms": analysis_ms,
                         "line_count": stats.get("line_count", len(lines)),
+                        "nlp_box_count": int(stats.get("nlp_span_count", 0)),
                         "error": None,
                     }
                 self.audit_logger.log_boxes(frame_id, boxes)
@@ -417,6 +479,7 @@ class ShieldController:
             ocr_ms = float(self._ocr_result["ocr_ms"])
             analysis_ms = float(self._ocr_result["analysis_ms"])
             line_count = int(self._ocr_result["line_count"])
+            nlp_box_count = int(self._ocr_result.get("nlp_box_count", 0))
             ocr_error = self._ocr_result["error"]
 
         lag = self._frame_id - ocr_fid
@@ -453,6 +516,8 @@ class ShieldController:
             line_count=line_count,
             shield_reason=reason,
             capture_backend=self.capture.name,
+            nlp_status=self.privacy.semantic_detector.status,
+            nlp_box_count=nlp_box_count,
             error=ocr_error,
         )
 

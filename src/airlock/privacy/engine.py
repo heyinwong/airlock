@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import threading
 import time
 from typing import Any
 
@@ -64,6 +65,55 @@ _OCR_HOMOGLYPH_TABLE = str.maketrans(
 def fold_ocr_homoglyphs(text: str) -> str:
     """Length-preserving 1:1 ASCII folding for common monospace OCR glyph confusions."""
     return text.translate(_OCR_HOMOGLYPH_TABLE)
+
+
+_SEMANTIC_PERSON_STOPWORDS = frozenset(
+    {
+        "i",
+        "me",
+        "my",
+        "mine",
+        "we",
+        "us",
+        "our",
+        "you",
+        "your",
+        "he",
+        "him",
+        "his",
+        "she",
+        "her",
+        "it",
+        "its",
+        "they",
+        "them",
+        "their",
+        "user",
+        "admin",
+        "hr",
+        "staff",
+        "client",
+        "employee",
+        "student",
+        "contractor",
+        "manager",
+        "team",
+        "customer",
+        "person",
+        "someone",
+        "anyone",
+    }
+)
+
+
+def _is_valid_semantic_entity(category: str, ent_text: str) -> bool:
+    cleaned = ent_text.strip()
+    if len(cleaned) < 2:
+        return False
+    low = cleaned.lower()
+    if category == "PII" and low in _SEMANTIC_PERSON_STOPWORDS:
+        return False
+    return True
 
 
 def is_explanatory_text(normalized_text: str) -> bool:
@@ -137,6 +187,7 @@ class PrivacyEngine:
         self.semantic_detector = OptionalGLiNER2Detector(enabled=nlp_enabled)
         self.last_semantic_batch_at = 0.0
         self.semantic_cache: dict[str, tuple[float, list[DetectionSpan]]] = {}
+        self._semantic_cache_lock = threading.Lock()
         self.temporal_cache: dict[str, tuple[float, RedactionBox]] = {}
 
         self.rules: list[RuleSpec] = []
@@ -169,6 +220,8 @@ class PrivacyEngine:
     def set_category_enabled(self, category: str, enabled: bool) -> None:
         if category in self.settings.get("categories", {}):
             self.settings["categories"][category]["enabled"] = bool(enabled)
+            with self._semantic_cache_lock:
+                self.semantic_cache.clear()
             self.reload_rules()
 
     def set_profile(self, profile: str) -> None:
@@ -179,6 +232,8 @@ class PrivacyEngine:
         self.settings["enable_nlp"] = current_nlp
         self.settings["precision_mode"] = current_precision
         self.settings["redaction_style"] = current_style
+        with self._semantic_cache_lock:
+            self.semantic_cache.clear()
         self.reload_rules()
 
     def set_precision_mode(self, mode: PrecisionMode) -> None:
@@ -187,8 +242,14 @@ class PrivacyEngine:
     def set_nlp_enabled(self, enabled: bool) -> None:
         self.settings["enable_nlp"] = bool(enabled)
         self.semantic_detector.enabled = bool(enabled)
+        with self._semantic_cache_lock:
+            self.semantic_cache.clear()
         if enabled:
             self.semantic_detector.preload_async()
+
+    def clear_semantic_cache(self) -> None:
+        with self._semantic_cache_lock:
+            self.semantic_cache.clear()
 
     def reload_rules(self) -> None:
         self.rules = build_builtin_rules(self.enabled_categories)
@@ -272,24 +333,115 @@ class PrivacyEngine:
             return float(self.semantic_threshold)
         return float(self.settings["categories"].get(category, {}).get("confidence_threshold", 0.75))
 
-    def _run_semantic_spans(self, lines: list[OCRLine], candidate_indices: list[int], now: float) -> dict[int, list[DetectionSpan]]:
+    def _entities_to_spans(self, text: str, entities: list[dict[str, Any]]) -> list[DetectionSpan]:
+        line_spans: list[DetectionSpan] = []
+        for ent in entities:
+            cat = ent["category"]
+            score = float(ent["score"])
+            if score < self._semantic_threshold_for(cat):
+                continue
+            s = ent.get("start")
+            e = ent.get("end")
+            ent_text = str(ent.get("text", ""))
+            if s is None or e is None:
+                pos = text.find(ent_text) if ent_text else -1
+                if pos >= 0:
+                    s, e = pos, pos + len(ent_text)
+                else:
+                    s, e = 0, len(text)
+            matched_slice = text[int(s) : int(e)]
+            if not _is_valid_semantic_entity(cat, matched_slice or ent_text):
+                continue
+            line_spans.append(
+                DetectionSpan(
+                    start=int(s),
+                    end=int(e),
+                    category=cat,
+                    rule_name=f"NLP:{cat.upper()}",
+                    source="semantic_model",
+                    confidence=score,
+                    matched_text=matched_slice,
+                    is_value_only=True,
+                )
+            )
+        return _dedupe_overlapping_spans(line_spans)
+
+    def _lookup_semantic_cache(
+        self, lines: list[OCRLine], candidate_indices: list[int], now: float
+    ) -> tuple[dict[int, list[DetectionSpan]], list[int]]:
         results: dict[int, list[DetectionSpan]] = {}
-        if not self.semantic_detector.enabled or not candidate_indices:
-            return results
-
         uncached_idx: list[int] = []
-        uncached_texts: list[str] = []
-        for idx in candidate_indices:
-            norm = lines[idx].normalized_text
-            cached = self.semantic_cache.get(norm)
-            if cached is not None and cached[0] >= now:
-                results[idx] = cached[1]
-            else:
-                self.semantic_cache.pop(norm, None)
-                uncached_idx.append(idx)
-                uncached_texts.append(lines[idx].text)
+        with self._semantic_cache_lock:
+            for idx in candidate_indices:
+                norm = lines[idx].normalized_text
+                cached = self.semantic_cache.get(norm)
+                if cached is not None and cached[0] >= now:
+                    results[idx] = cached[1]
+                else:
+                    self.semantic_cache.pop(norm, None)
+                    uncached_idx.append(idx)
+        return results, uncached_idx
 
-        if not uncached_texts:
+    def analyze_semantic_candidates(
+        self,
+        candidates: list[tuple[str, str]],
+        now: float | None = None,
+        block_on_load: bool = True,
+    ) -> int:
+        """Run GLiNER2 on (normalized_text, raw_text) pairs in a background worker & populate cache.
+
+        Returns the number of newly discovered semantic spans (0 if nothing new or model not ready).
+        """
+        if not self.semantic_detector.enabled or not candidates:
+            return 0
+        ts = time.time() if now is None else now
+
+        # Deduplicate and skip entries already fresh in cache
+        pending_norms: list[str] = []
+        pending_texts: list[str] = []
+        seen: set[str] = set()
+        with self._semantic_cache_lock:
+            for norm, raw in candidates:
+                if not norm or norm in seen or is_explanatory_text(norm):
+                    continue
+                seen.add(norm)
+                cached = self.semantic_cache.get(norm)
+                if cached is not None and cached[0] >= ts:
+                    continue
+                pending_norms.append(norm)
+                pending_texts.append(raw)
+
+        if not pending_texts:
+            return 0
+
+        raw_preds = self.semantic_detector.predict(
+            pending_texts,
+            self.enabled_categories,
+            threshold=self.semantic_threshold if self.semantic_threshold is not None else 0.5,
+            block_on_load=block_on_load,
+        )
+        if raw_preds is None:
+            # Model still loading or failed — DO NOT poison cache with empty lists!
+            return 0
+
+        new_span_count = 0
+        done_ts = time.time()
+        with self._semantic_cache_lock:
+            for norm, text, entities in zip(pending_norms, pending_texts, raw_preds):
+                deduped = self._entities_to_spans(text, entities)
+                self.semantic_cache[norm] = (done_ts + SEMANTIC_CACHE_TTL_SECONDS, deduped)
+                new_span_count += len(deduped)
+        self.last_semantic_batch_at = done_ts
+        return new_span_count
+
+    def _run_semantic_spans(
+        self, lines: list[OCRLine], candidate_indices: list[int], now: float
+    ) -> dict[int, list[DetectionSpan]]:
+        if not self.semantic_detector.enabled or not candidate_indices:
+            return {}
+
+        results, uncached_idx = self._lookup_semantic_cache(lines, candidate_indices, now)
+        if not uncached_idx:
             return results
 
         if (
@@ -298,48 +450,26 @@ class PrivacyEngine:
         ):
             return results
 
+        uncached_texts = [lines[idx].text for idx in uncached_idx]
         raw_preds = self.semantic_detector.predict(
             uncached_texts,
             self.enabled_categories,
             threshold=self.semantic_threshold if self.semantic_threshold is not None else 0.5,
             block_on_load=self.semantic_block_on_load,
         )
-        self.last_semantic_batch_at = now
+        if raw_preds is None:
+            # Model is warming up asynchronously — do NOT cache empty results for 30s!
+            return results
 
-        for idx, text, entities in zip(uncached_idx, uncached_texts, raw_preds):
-            line_spans: list[DetectionSpan] = []
-            for ent in entities:
-                cat = ent["category"]
-                score = float(ent["score"])
-                if score < self._semantic_threshold_for(cat):
-                    continue
-                s = ent.get("start")
-                e = ent.get("end")
-                ent_text = ent.get("text", "")
-                if s is None or e is None:
-                    pos = text.find(ent_text) if ent_text else -1
-                    if pos >= 0:
-                        s, e = pos, pos + len(ent_text)
-                    else:
-                        s, e = 0, len(text)
-                line_spans.append(
-                    DetectionSpan(
-                        start=int(s),
-                        end=int(e),
-                        category=cat,
-                        rule_name=cat.upper(),
-                        source="semantic_model",
-                        confidence=score,
-                        matched_text=text[int(s) : int(e)],
-                        is_value_only=True,
-                    )
+        self.last_semantic_batch_at = now
+        with self._semantic_cache_lock:
+            for idx, text, entities in zip(uncached_idx, uncached_texts, raw_preds):
+                deduped = self._entities_to_spans(text, entities)
+                self.semantic_cache[lines[idx].normalized_text] = (
+                    now + SEMANTIC_CACHE_TTL_SECONDS,
+                    deduped,
                 )
-            deduped = _dedupe_overlapping_spans(line_spans)
-            self.semantic_cache[lines[idx].normalized_text] = (
-                now + SEMANTIC_CACHE_TTL_SECONDS,
-                deduped,
-            )
-            results[idx] = deduped
+                results[idx] = deduped
 
         return results
 
@@ -352,12 +482,14 @@ class PrivacyEngine:
         pad_x: float = 3.0,
         pad_y: float = 2.0,
         use_temporal: bool = True,
+        allow_semantic_inference: bool = True,
     ) -> tuple[list[RedactionBox], dict[str, Any]]:
         """Scan OCRLines into concrete RedactionBoxes (span-level or line-level) and release ObjC refs."""
         ts = time.time() if now is None else now
         boxes: list[RedactionBox] = []
         active_keys: set[str] = set()
         semantic_candidates: list[int] = []
+        uncached_semantic_lines: list[tuple[str, str]] = []
         line_spans_map: dict[int, list[DetectionSpan]] = {}
 
         try:
@@ -369,10 +501,19 @@ class PrivacyEngine:
                     self.semantic_detector.enabled
                     and len(line.normalized_text) >= 6
                     and not re.fullmatch(r"[\d\W]+", line.normalized_text)
+                    and not is_explanatory_text(line.normalized_text)
                 ):
                     semantic_candidates.append(idx)
 
-            sem_map = self._run_semantic_spans(lines, semantic_candidates, ts)
+            if allow_semantic_inference:
+                sem_map = self._run_semantic_spans(lines, semantic_candidates, ts)
+            else:
+                # Non-blocking fast path: apply cached GLiNER2 spans immediately and return
+                # uncached candidate lines so the dedicated NLP worker thread processes them.
+                sem_map, uncached_idx = self._lookup_semantic_cache(lines, semantic_candidates, ts)
+                uncached_semantic_lines = [
+                    (lines[i].normalized_text, lines[i].text) for i in uncached_idx
+                ]
             for idx, spans in sem_map.items():
                 if spans:
                     line_spans_map[idx] = spans
@@ -455,6 +596,8 @@ class PrivacyEngine:
                 "persisted_count": persisted_count,
                 "precision_mode": self.precision_mode.value,
                 "nlp_available": self.semantic_detector.model is not None,
+                "nlp_status": self.semantic_detector.status,
+                "uncached_semantic_lines": uncached_semantic_lines,
             }
             return boxes, stats
         finally:

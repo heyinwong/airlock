@@ -358,7 +358,12 @@ class OverlayView(AppKit.NSView):
             else:
                 detail = f"watching {tel.line_count} lines · 0 secrets"
             if detail is not None:
-                label = f"  AIRLOCK ON · {detail} · {tel.ocr_ms:.0f}ms · local"
+                nlp_tag = ""
+                if tel.nlp_status == "ready":
+                    nlp_tag = " · +NLP"
+                elif tel.nlp_status == "loading":
+                    nlp_tag = " · NLP…"
+                label = f"  AIRLOCK ON · {detail} · {tel.ocr_ms:.0f}ms{nlp_tag} · local"
         else:
             label = (
                 f"  {status_txt} · {len(state.boxes)} masked · "

@@ -65,6 +65,8 @@ class AirlockMenuBarApp(AppKit.NSObject):
             self._privacy.settings["redaction_style"] = self._options["style"]
         if self._options.get("precision"):
             self._privacy.settings["precision_mode"] = self._options["precision"]
+        if self._options.get("enable_nlp"):
+            self._privacy.set_nlp_enabled(True)
 
         self._controller = ShieldController(
             overlay=self._overlay,
@@ -507,9 +509,10 @@ class AirlockMenuBarApp(AppKit.NSObject):
         save_settings(self._privacy.settings, self._settings_path)
 
     def onToggleNLP_(self, _sender):
-        self._privacy.set_nlp_enabled(not self._privacy.semantic_detector.enabled)
-        self._controller.force_rescan()
+        self._controller.set_nlp_enabled(not self._privacy.semantic_detector.enabled)
         save_settings(self._privacy.settings, self._settings_path)
+        if self._control_panel is not None:
+            self._control_panel.refresh()
 
     def onToggleMotionShield_(self, _sender):
         self._controller.motion_shield_enabled = not self._controller.motion_shield_enabled

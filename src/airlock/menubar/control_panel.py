@@ -125,6 +125,12 @@ class _PanelActionTarget(AppKit.NSObject):
             self._panel.app_delegate._save_current_settings()
         self._panel.refresh()
 
+    def onToggleNLP_(self, sender):
+        enabled = bool(sender.state() == AppKit.NSControlStateValueOn)
+        self._panel.app_delegate._controller.set_nlp_enabled(enabled)
+        self._panel.app_delegate._save_current_settings()
+        self._panel.refresh()
+
     def onToggleScrollCurtain_(self, sender):
         enabled = bool(sender.state() == AppKit.NSControlStateValueOn)
         self._panel.app_delegate._controller.motion_shield_enabled = enabled
@@ -173,7 +179,7 @@ class AirlockControlPanel:
         self._demo_window: AppKit.NSWindow | None = None
         self._in_demo_mode: bool = False
 
-        w, h = 420.0, 560.0
+        w, h = 420.0, 602.0
         screen = AppKit.NSScreen.mainScreen() or AppKit.NSScreen.screens()[0]
         sf = screen.visibleFrame()
         x = float(sf.origin.x + sf.size.width - w - 36.0)
@@ -297,8 +303,16 @@ class AirlockControlPanel:
         self._prec_seg.setAction_("onPrecisionSegment:")
         content.addSubview_(self._prec_seg)
 
+        # Local Semantic NLP (GLiNER2) toggle
+        self._nlp_chk = AppKit.NSButton.alloc().initWithFrame_(NSMakeRect(22, 76, 376, 22))
+        self._nlp_chk.setButtonType_(AppKit.NSButtonTypeSwitch)
+        self._nlp_chk.setTitle_("Local Semantic NLP (GLiNER2 · Free-form PII & Business)")
+        self._nlp_chk.setTarget_(self._target)
+        self._nlp_chk.setAction_("onToggleNLP:")
+        content.addSubview_(self._nlp_chk)
+
         # Strict Scroll Curtain checkbox
-        self._scroll_chk = AppKit.NSButton.alloc().initWithFrame_(NSMakeRect(22, 46, 376, 20))
+        self._scroll_chk = AppKit.NSButton.alloc().initWithFrame_(NSMakeRect(22, 48, 376, 22))
         self._scroll_chk.setButtonType_(AppKit.NSButtonTypeSwitch)
         self._scroll_chk.setTitle_("Fail-Closed Curtain on Fast Scroll (Strict Zoom Mode)")
         self._scroll_chk.setTarget_(self._target)
@@ -353,8 +367,14 @@ class AirlockControlPanel:
             )
 
         r = self.app_delegate._overlay.quartz_rect
+        nlp_st = priv.semantic_detector.status
+        nlp_info = (
+            "GLiNER2 Ready"
+            if nlp_st == "ready"
+            else ("GLiNER2 Loading…" if nlp_st == "loading" else ("NLP Off" if nlp_st == "off" else f"NLP {nlp_st}"))
+        )
         self._telemetry_lbl.setStringValue_(
-            f"Area {int(r.width)}×{int(r.height)} pt · OCR {tel.ocr_ms:.0f} ms · 0 KB cloud"
+            f"Area {int(r.width)}×{int(r.height)} pt · OCR {tel.ocr_ms:.0f} ms · {nlp_info} · 0 KB cloud"
         )
 
         perm_ok = has_screen_recording_permission()
@@ -383,6 +403,24 @@ class AirlockControlPanel:
 
         prec_idx = 0 if priv.precision_mode == PrecisionMode.SPAN else 1
         self._prec_seg.setSelectedSegment_(prec_idx)
+
+        nlp_installed = priv.semantic_detector.installed
+        self._nlp_chk.setEnabled_(nlp_installed)
+        self._nlp_chk.setState_(
+            AppKit.NSControlStateValueOn
+            if (nlp_installed and priv.semantic_detector.enabled)
+            else AppKit.NSControlStateValueOff
+        )
+        if not nlp_installed:
+            self._nlp_chk.setTitle_("Local Semantic NLP (GLiNER2 — not bundled)")
+        elif nlp_st == "loading":
+            self._nlp_chk.setTitle_("Local Semantic NLP (GLiNER2 · Loading local model…)")
+        elif nlp_st == "ready":
+            self._nlp_chk.setTitle_("Local Semantic NLP (GLiNER2 · Active, 100% Local)")
+        elif nlp_st == "error":
+            self._nlp_chk.setTitle_("Local Semantic NLP (GLiNER2 · Load failed, check logs)")
+        else:
+            self._nlp_chk.setTitle_("Local Semantic NLP (GLiNER2 · Free-form PII & Business)")
 
         self._scroll_chk.setState_(
             AppKit.NSControlStateValueOn if ctrl.motion_shield_enabled else AppKit.NSControlStateValueOff
