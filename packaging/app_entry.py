@@ -4,10 +4,39 @@ from __future__ import annotations
 
 import sys
 
-from airlock.cli import main
+
+def _is_already_running() -> bool:
+    try:
+        import AppKit
+
+        cur = AppKit.NSRunningApplication.currentApplication()
+        bid = cur.bundleIdentifier()
+        if not bid:
+            return False
+        instances = AppKit.NSRunningApplication.runningApplicationsWithBundleIdentifier_(bid)
+        return len(instances or []) > 1
+    except Exception:
+        return False
+
 
 if __name__ == "__main__":
-    # When double-clicked from Finder, macOS passes no CLI flags (or -psn_...);
-    # strip any Finder -psn argument and launch cleanly into the Menu Bar.
+    # When double-clicked from Finder/Spotlight, strip -psn_... and avoid duplicate Menu Bar icons
     cleaned = [a for a in sys.argv[1:] if not a.startswith("-psn_")]
-    sys.exit(main(cleaned))
+    if cleaned:
+        from airlock.cli import main
+
+        sys.exit(main(cleaned))
+
+    if _is_already_running():
+        sys.exit(0)
+
+    from airlock.menubar.app import run_menubar_app
+
+    run_menubar_app(
+        start_active=False,
+        profile="developer",
+        style="frosted",
+        precision="span",
+        prompt_permissions_on_launch=True,
+    )
+

@@ -129,6 +129,28 @@ class AirlockMenuBarApp(AppKit.NSObject):
             self._controller.set_active(True)
         self._refresh_status_icon()
 
+        # First-run onboarding when launched as a standalone .app without Screen Recording permission
+        if self._options.get("prompt_permissions_on_launch", False) and not has_screen_recording_permission():
+            request_screen_recording_permission()
+            alert = AppKit.NSAlert.alloc().init()
+            alert.setMessageText_("Welcome to Airlock")
+            alert.setInformativeText_(
+                "Airlock is now running in your top macOS Menu Bar (shield icon).\n\n"
+                "To mask sensitive text before screen sharing or AI agents see it:\n"
+                "1. Enable Screen Recording for Airlock in System Settings → Privacy & Security.\n"
+                "2. Press ⌘⇧P (or click the Menu Bar icon) to start shielding.\n"
+                "3. Press ⌘⇧X anytime for an instant Emergency Privacy Curtain."
+            )
+            alert.addButtonWithTitle_("Open System Settings")
+            alert.addButtonWithTitle_("Later")
+            if alert.runModal() == AppKit.NSAlertFirstButtonReturn:
+                subprocess.Popen(
+                    [
+                        "open",
+                        "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+                    ]
+                )
+
     def onScreenParametersChanged_(self, _notification):
         """Auto-realign full-screen overlay when external monitors are plugged/unplugged or scaled."""
         if self._tracking_display_id is None:
