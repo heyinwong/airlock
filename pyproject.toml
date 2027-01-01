@@ -4,10 +4,10 @@ build-backend = "hatchling.build"
 
 [project]
 name = "airlock-mac"
-version = "0.2.0"
-description = "Zero-cloud, pre-egress real-time privacy airlock for macOS screen sharing and screen-reading AI agents."
+version = "0.3.0"
+description = "Zero-cloud, pre-egress real-time screen privacy & content shield for macOS."
 readme = "README.md"
-license = { text = "MIT" }
+license = { text = "AGPL-3.0-only" }
 requires-python = ">=3.11,<3.14"
 dependencies = [
     "numpy>=2.0",

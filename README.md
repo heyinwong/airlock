@@ -3,9 +3,9 @@
 [![CI](https://github.com/heyinwong/airlock/actions/workflows/ci.yml/badge.svg)](https://github.com/heyinwong/airlock/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/heyinwong/airlock?color=1e8e5a)](https://github.com/heyinwong/airlock/releases/latest)
 [![macOS 13+](https://img.shields.io/badge/macOS-13%2B%20Apple%20Silicon-4b5563)](https://github.com/heyinwong/airlock/releases)
-[![License: MIT](https://img.shields.io/badge/License-MIT-slate.svg)](LICENSE)
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-slate.svg)](LICENSE)
 
-Local, pre-egress screen redaction for macOS. Airlock masks API keys, passwords, credit cards, personal identifiers, pop-up notifications, and sensitive app windows on Apple Silicon before pixels reach Zoom, Google Meet, or desktop screen-reading AI agents such as OpenAI Skydive.
+Local, pre-egress screen privacy and content shield for macOS. Airlock masks API keys, passwords, credit cards, personal identifiers, pop-up notifications, sensitive app windows, custom spoilers, and cross-app cyberbullying on Apple Silicon before pixels reach Zoom, Google Meet, desktop AI agents (such as OpenAI Skydive), or your own screen.
 
 ![Airlock Real-Time Pre-Egress Privacy Demo](docs/images/airlock_demo.gif)
 
@@ -69,6 +69,17 @@ Apple Vision runs directly on zero-copy `CGImageRef` frames without JPEG encode/
 - **30 Hz fail-closed motion blur**: If pixels directly under active masks move or ≥25% of grid cells shift during a drag or scroll, Airlock paints an irreversible frosted blur within 33 ms and holds it until the post-motion OCR scan finishes (~150 ms after release). Unrelated corner animations (≤6.25% of the screen) do not trigger full-screen blur.
 - **Global shortcuts without Accessibility permission**: Carbon HIToolbox `RegisterEventHotKey` powers `Cmd+Shift+X` (Emergency Curtain) and `Cmd+Shift+P` (Pause/Resume) across all Spaces.
 - **Sanitized local logs**: `~/.airlock/logs/audit.jsonl` records masked previews (`sk-p••••••7654`), rule names, and timings. Raw secrets are never written to disk.
+
+### Custom rules, file/PDF upload, and natural language ("Tell AI")
+Open **Rules…** from the control panel or menu bar to customize exactly what gets hidden and what stays visible on any standard Mac (no external GPU server or API key required):
+- **Must-Hide & Never-Hide (Allowlist)**: Add words, phrases, or project codenames; allowlist entries take top priority and override Regex, local PII AI, and toxicity detectors.
+- **Upload a file or resume**: Import `.txt` / `.csv` wordlists directly, or scan a personal `.pdf` / `.md` / `.txt` document locally via macOS PDFKit to extract your own name, email, phone, address, and IDs into a personal must-hide list.
+- **Tell AI in English or Chinese**: Write instructions like `"Hide Dune 3 spoilers, PROJ- IDs, and cyberbullying; never hide test@example.com"` to compile structured rules offline with the built-in parser (or optionally point it at any OpenAI-compatible endpoint such as local Mac Ollama).
+
+### Cross-app cyberbullying & content shield (21.8 MB ONNX, ~6 ms)
+Unlike browser-only extensions that break when a site changes its DOM, Airlock filters abusive text at the macOS visual layer across Discord, X, Reddit, Slack, Mail, messaging apps, and game chats:
+- Runs `minuva/MiniLMv2-toxic-jigsaw-onnx` (Apache 2.0, **21.8 MB** quantized ONNX) on `onnxruntime` (~70 ms load, **6.2 ms** per 11-line batch on Apple Silicon CPU) alongside local CJK harassment patterns and developer-safe guards (so `"kill the zombie worker process"` stays unmasked).
+- Renders filtered lines with a calm neutral cover (`Hidden · Content filtered`) and pairs with 30 Hz scroll blur so toxic text is covered before the page settles.
 
 ### Local semantic AI (optional, non-blocking)
 When enabled in the control panel or via `--nlp`, a dedicated background worker scores lines that deterministic rules miss without slowing down the ~150 ms Regex path:
@@ -203,6 +214,8 @@ src/airlock/
 │   ├── validators.py     # Luhn + IIN, ATO TFN Mod-11, AU Medicare Mod-10, Shannon entropy
 │   ├── rules.py          # Secrets & Australian PII deterministic rules
 │   ├── policy.py         # Profiles (developer, au_personal, general) & JSON settings
+│   ├── custom_policy.py  # Block/allow lists, PDFKit/CSV import, offline & OpenAI-compat NL compiler
+│   ├── content_shield.py # 21.8 MB ONNX cyberbullying / hate-speech shield (~6 ms/batch)
 │   ├── openai_filter.py  # Optional openai/privacy-filter (50M MoE) ONNX + BIOES Viterbi
 │   ├── semantic.py       # Optional GLiNER2 local backend
 │   └── engine.py         # Multi-span scanner, homoglyph folding, async semantic cache
@@ -218,10 +231,11 @@ src/airlock/
 ├── menubar/
 │   ├── app.py            # Native NSStatusBar app, multi-display manager, auto-trigger watcher
 │   ├── control_panel.py  # Native macOS vibrancy control panel & synthetic live demo
+│   ├── policy_editor.py  # Custom rules, Tell AI compiler, file/PDF upload & cyberbullying tab
 │   └── roi_selector.py   # Click-and-drag region selector
 └── cli.py                # `airlock` CLI entry point
 ```
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+GNU Affero General Public License v3.0 (**AGPL-3.0-only**) — see [LICENSE](LICENSE). Airlock is free and fully auditable for personal and open-source use; closed-source commercial redistribution requires a separate commercial license from the copyright holder.

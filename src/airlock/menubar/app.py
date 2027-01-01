@@ -17,6 +17,7 @@ from airlock.capture.window_tracker import DEFAULT_AUTOTRIGGER_BUNDLES, DEFAULT_
 from airlock.coords import get_mac_displays
 from airlock.input.hotkey import CarbonHotkeyManager, MOD_CMD, MOD_SHIFT
 from airlock.menubar.control_panel import AirlockControlPanel
+from airlock.menubar.policy_editor import AirlockPolicyEditor
 from airlock.menubar.roi_selector import NativeROISelector
 from airlock.overlay.window import ClickThroughOverlayWindow
 from airlock.pipeline.controller import ShieldController
@@ -82,6 +83,7 @@ class AirlockMenuBarApp(AppKit.NSObject):
         self._timer = None
         self._last_icon_state = None
         self._control_panel: AirlockControlPanel | None = None
+        self._policy_editor: AirlockPolicyEditor | None = None
         self._tick_counter: int = 0
         self._tracking_display_id: int | None = self._detect_current_display_id()
         self._sync_curtain_inset()
@@ -290,6 +292,12 @@ class AirlockMenuBarApp(AppKit.NSObject):
             self._control_panel = AirlockControlPanel(self)
         return self._control_panel
 
+    @objc.python_method
+    def _ensure_policy_editor(self) -> AirlockPolicyEditor:
+        if self._policy_editor is None:
+            self._policy_editor = AirlockPolicyEditor(self)
+        return self._policy_editor
+
     def onWorkspaceAppLaunched_(self, notification):
         """Auto-enable Airlock when a meeting app or screen-reading agent launches."""
         if not self._auto_trigger_enabled or self._controller.active:
@@ -455,6 +463,7 @@ class AirlockMenuBarApp(AppKit.NSObject):
 
         # Primary Controls
         self._add_item(menu, "Open Control Panel…", action="onShowControlPanel:")
+        self._add_item(menu, "Customize Rules & Content Shield…", action="onShowPolicyEditor:")
         toggle_title = "Pause Shield (⌘⇧P)" if self._controller.active else "Start Shield (⌘⇧P)"
         self._add_item(menu, toggle_title, action="onToggleActive:")
         panic_title = (
@@ -553,6 +562,12 @@ class AirlockMenuBarApp(AppKit.NSObject):
                 represented=cat,
                 checked=self._privacy.enabled_categories.get(cat, False),
             )
+        self._add_item(
+            cat_menu,
+            "Cyberbullying & Hate Speech Shield (Local ONNX)",
+            action="onToggleToxicity:",
+            checked=self._privacy.toxicity_detector.enabled,
+        )
         cat_menu.addItem_(AppKit.NSMenuItem.separatorItem())
         self._add_item(
             cat_menu,
@@ -663,6 +678,19 @@ class AirlockMenuBarApp(AppKit.NSObject):
     # ---- Menu Actions ----
     def onShowControlPanel_(self, _sender):
         self._ensure_control_panel().show()
+
+    def onShowPolicyEditor_(self, _sender):
+        self._ensure_policy_editor().show()
+
+    def onToggleToxicity_(self, _sender):
+        self._controller.set_toxicity_enabled(not self._privacy.toxicity_detector.enabled)
+        for c in self._secondary_controllers:
+            c.force_rescan()
+        self._save_current_settings()
+        if self._control_panel is not None:
+            self._control_panel.refresh()
+        if self._policy_editor is not None:
+            self._policy_editor.refresh()
 
     def onToggleActive_(self, _sender):
         self._handle_toggle_hotkey()

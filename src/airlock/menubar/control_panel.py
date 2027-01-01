@@ -162,6 +162,9 @@ class _PanelActionTarget(AppKit.NSObject):
     def onOpenLogs_(self, _sender):
         subprocess.Popen(["open", str(default_log_dir())])
 
+    def onCustomizeRules_(self, _sender):
+        self._panel.app_delegate.onShowPolicyEditor_(None)
+
 
 def _make_label(
     text: str,
@@ -385,9 +388,9 @@ class AirlockControlPanel:
         self._nlp_chk.setAction_("onToggleNLP:")
         content.addSubview_(self._nlp_chk)
 
-        # Footer: Profile + Audit Logs
+        # Footer: Profile + Customize Rules + Audit Logs
         self._profile_pop = AppKit.NSPopUpButton.alloc().initWithFrame_pullsDown_(
-            NSMakeRect(18, 6, w - 122, 24), False
+            NSMakeRect(18, 6, w - 186, 24), False
         )
         for meta in PROFILES.values():
             self._profile_pop.addItemWithTitle_(meta["display_name"])
@@ -395,8 +398,14 @@ class AirlockControlPanel:
         self._profile_pop.setAction_("onProfileChanged:")
         content.addSubview_(self._profile_pop)
 
-        logs_btn = AppKit.NSButton.alloc().initWithFrame_(NSMakeRect(w - 98, 6, 78, 24))
-        _style_button(logs_btn, "Logs", "doc.plaintext")
+        rules_btn = AppKit.NSButton.alloc().initWithFrame_(NSMakeRect(w - 162, 6, 86, 24))
+        _style_button(rules_btn, "Rules…", "slider.horizontal.3")
+        rules_btn.setTarget_(self._target)
+        rules_btn.setAction_("onCustomizeRules:")
+        content.addSubview_(rules_btn)
+
+        logs_btn = AppKit.NSButton.alloc().initWithFrame_(NSMakeRect(w - 72, 6, 54, 24))
+        _style_button(logs_btn, "Logs", None)
         logs_btn.setTarget_(self._target)
         logs_btn.setAction_("onOpenLogs:")
         content.addSubview_(logs_btn)

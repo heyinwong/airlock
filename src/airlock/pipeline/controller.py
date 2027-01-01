@@ -140,6 +140,7 @@ class ShieldController:
         self._worker_thread: threading.Thread | None = None
         self._nlp_thread: threading.Thread | None = None
         self.privacy.semantic_detector.on_ready = self._on_nlp_model_ready
+        self.privacy.toxicity_detector.on_ready = self._on_nlp_model_ready
 
     @property
     def telemetry(self) -> FrameTelemetry:
@@ -248,6 +249,12 @@ class ShieldController:
         else:
             self.privacy.clear_temporal_cache()
         self._last_ocr_submit_at = 0.0  # force immediate re-scan
+
+    def set_toxicity_enabled(self, enabled: bool, threshold: float | None = None) -> None:
+        self.privacy.set_toxicity_enabled(bool(enabled), threshold=threshold)
+        if not enabled:
+            self.privacy.clear_temporal_cache()
+        self._last_ocr_submit_at = 0.0
 
     def _on_nlp_model_ready(self) -> None:
         # Trigger an immediate re-scan once GLiNER2 finishes loading in the background

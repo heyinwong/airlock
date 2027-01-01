@@ -349,6 +349,10 @@ class OverlayView(AppKit.NSView):
         elif state.style == RedactionStyle.SOLID:
             _ns_color(SOLID_FILL_RGB, 1.0).setFill()
             path.fill()
+        elif box.category == "ContentSafety":
+            # Calm, non-alarming neutral frosted slate cover for cyberbullying/spoilers
+            _ns_color((0.16, 0.18, 0.21), 1.0).setFill()
+            path.fill()
         else:
             # Default FROSTED: 100% opaque neutral obsidian pill (#141820, DESIGN.md) with subtle edge strip
             _ns_color(MASK_FILL_RGB, 1.0).setFill()
@@ -364,13 +368,16 @@ class OverlayView(AppKit.NSView):
             AppKit.NSGraphicsContext.restoreGraphicsState()
 
         # Crisp subtle outline
-        _ns_color(accent, 0.72).setStroke()
+        _ns_color(accent, 0.50 if box.category == "ContentSafety" else 0.72).setStroke()
         path.setLineWidth_(1.0)
         path.stroke()
 
         # Micro badge inside or above box when space allows
         if state.show_badges and r.width >= 36.0 and r.height >= 12.0:
-            label = box.rule_name if len(box.rule_name) <= 16 else box.category.upper()
+            if box.category == "ContentSafety":
+                label = "Hidden · Spoiler" if "SPOILER" in box.rule_name else "Hidden · Content filtered"
+            else:
+                label = box.rule_name if len(box.rule_name) <= 16 else box.category.upper()
             attrs = {
                 AppKit.NSFontAttributeName: AppKit.NSFont.monospacedSystemFontOfSize_weight_(
                     min(9.5, max(7.5, r.height * 0.52)),

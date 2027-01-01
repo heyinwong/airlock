@@ -15,6 +15,7 @@ CATEGORY_ACCENTS: dict[str, tuple[float, float, float]] = {
     "Education": (0.16, 0.62, 0.56),  # #2A9D90
     "Numeric": (0.72, 0.64, 0.24),    # #B8A43C
     "Custom": (0.85, 0.42, 0.26),     # #D96B43
+    "ContentSafety": (0.46, 0.51, 0.58),  # Calm neutral slate for cyberbullying/spoilers
 }
 
 # Mask pill & curtain neutral obsidian fill (#141820) — 100% opaque to prevent bleed-through

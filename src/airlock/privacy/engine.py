@@ -12,6 +12,8 @@ from airlock.ocr.span_mapper import (
     release_line_candidates,
     resolve_span_boxes,
 )
+from airlock.privacy.content_shield import OptionalToxicityDetector
+from airlock.privacy.custom_policy import CustomPolicyStore
 from airlock.privacy.openai_filter import (
     OptionalOpenAIPrivacyFilter,
     is_onnx_privacy_filter_installed,
@@ -162,9 +164,12 @@ class PrivacyEngine:
         settings: dict[str, Any] | None = None,
         settings_path: str | None = None,
         custom_rules_path: str | None = None,
+        custom_policy_path: str | None = None,
+        custom_policy: CustomPolicyStore | None = None,
         profile: str = "developer",
         use_semantic_model: bool | None = None,
         semantic_backend: str | None = None,
+        use_toxicity_shield: bool | None = None,
         use_deterministic_rules: bool = True,
         semantic_threshold: float | None = None,
         semantic_min_interval_seconds: float = 1.2,
@@ -185,6 +190,17 @@ class PrivacyEngine:
         self.semantic_block_on_load = bool(semantic_block_on_load)
         self.temporal_persistence_seconds = max(float(temporal_persistence_seconds), 0.0)
 
+        if custom_policy is not None:
+            self.custom_policy = custom_policy
+        elif custom_policy_path is not None:
+            self.custom_policy = CustomPolicyStore(path=custom_policy_path)
+        elif settings_path is not None:
+            from pathlib import Path
+
+            self.custom_policy = CustomPolicyStore(path=Path(settings_path).parent / "custom_policy.json")
+        else:
+            self.custom_policy = CustomPolicyStore(path=None)
+
         nlp_enabled = (
             bool(use_semantic_model)
             if use_semantic_model is not None
@@ -192,6 +208,16 @@ class PrivacyEngine:
         )
         backend_choice = semantic_backend or str(self.settings.get("nlp_backend", "auto"))
         self.semantic_detector: Any = self._build_semantic_detector(backend_choice, nlp_enabled)
+
+        tox_enabled = (
+            bool(use_toxicity_shield)
+            if use_toxicity_shield is not None
+            else bool(self.settings.get("enable_toxicity", False))
+        )
+        tox_thr = float(self.settings.get("toxicity_threshold", 0.72))
+        self.toxicity_detector = OptionalToxicityDetector(enabled=tox_enabled, threshold=tox_thr)
+        self.toxicity_cache: dict[str, tuple[float, list[DetectionSpan]]] = {}
+
         self.last_semantic_batch_at = 0.0
         self.semantic_cache: dict[str, tuple[float, list[DetectionSpan]]] = {}
         self._semantic_cache_lock = threading.Lock()
@@ -233,14 +259,22 @@ class PrivacyEngine:
 
     def set_profile(self, profile: str) -> None:
         current_nlp = self.semantic_detector.enabled
+        current_backend = self.settings.get("nlp_backend", "auto")
+        current_tox = self.toxicity_detector.enabled
         current_precision = self.settings.get("precision_mode", PrecisionMode.SPAN.value)
         current_style = self.settings.get("redaction_style", "frosted")
         self.settings = build_settings(profile=profile)
         self.settings["enable_nlp"] = current_nlp
+        self.settings["nlp_backend"] = current_backend
+        if profile == "content_guard":
+            self.set_toxicity_enabled(True)
+        else:
+            self.settings["enable_toxicity"] = current_tox
         self.settings["precision_mode"] = current_precision
         self.settings["redaction_style"] = current_style
         with self._semantic_cache_lock:
             self.semantic_cache.clear()
+            self.toxicity_cache.clear()
         self.reload_rules()
 
     def set_precision_mode(self, mode: PrecisionMode) -> None:
@@ -281,9 +315,23 @@ class PrivacyEngine:
         if enabled:
             self.semantic_detector.preload_async()
 
+    def set_toxicity_enabled(self, enabled: bool, threshold: float | None = None) -> None:
+        self.settings["enable_toxicity"] = bool(enabled)
+        self.toxicity_detector.enabled = bool(enabled)
+        if threshold is not None:
+            self.settings["toxicity_threshold"] = float(threshold)
+            self.toxicity_detector.threshold = float(threshold)
+        if enabled and "ContentSafety" in self.settings.get("categories", {}):
+            self.settings["categories"]["ContentSafety"]["enabled"] = True
+        with self._semantic_cache_lock:
+            self.toxicity_cache.clear()
+        if enabled:
+            self.toxicity_detector.preload_async()
+
     def clear_semantic_cache(self) -> None:
         with self._semantic_cache_lock:
             self.semantic_cache.clear()
+            self.toxicity_cache.clear()
 
     def reload_rules(self) -> None:
         self.rules = build_builtin_rules(self.enabled_categories)
@@ -303,6 +351,9 @@ class PrivacyEngine:
         strict = self.strict_checksums
         enabled_cats = self.enabled_categories
         spans: list[DetectionSpan] = []
+
+        # 0. User custom blocklist & custom regexes (always active, respects allowlist)
+        spans.extend(self.custom_policy.match_line(text))
 
         all_rules = self.custom_rules + self.rules
         for rule in all_rules:
@@ -330,6 +381,10 @@ class PrivacyEngine:
                     span_start, span_end = match.span(0)
                     is_val_only = False
 
+                matched_slice = text[span_start:span_end]
+                if self.custom_policy.is_allowed(matched_slice, text):
+                    continue
+
                 spans.append(
                     DetectionSpan(
                         start=span_start,
@@ -338,7 +393,7 @@ class PrivacyEngine:
                         rule_name=rule.name,
                         source="deterministic",
                         confidence=rule.confidence,
-                        matched_text=text[span_start:span_end],
+                        matched_text=matched_slice,
                         is_value_only=is_val_only,
                     )
                 )
@@ -347,6 +402,9 @@ class PrivacyEngine:
         if enabled_cats.get("Education", False) and not explanatory:
             if any(m in norm for m in ("student id", "student number")):
                 for match in re.finditer(r"\b\d{7,8}\b", scan_text):
+                    matched_slice = text[match.start() : match.end()]
+                    if self.custom_policy.is_allowed(matched_slice, text):
+                        continue
                     spans.append(
                         DetectionSpan(
                             start=match.start(),
@@ -355,7 +413,7 @@ class PrivacyEngine:
                             rule_name="STUDENT_ID",
                             source="deterministic",
                             confidence=0.96,
-                            matched_text=text[match.start():match.end()],
+                            matched_text=matched_slice,
                             is_value_only=True,
                         )
                     )
@@ -385,6 +443,8 @@ class PrivacyEngine:
                     s, e = 0, len(text)
             matched_slice = text[int(s) : int(e)]
             if not _is_valid_semantic_entity(cat, matched_slice or ent_text):
+                continue
+            if self.custom_policy.is_allowed(matched_slice, text):
                 continue
             line_spans.append(
                 DetectionSpan(
@@ -551,6 +611,57 @@ class PrivacyEngine:
             for idx, spans in sem_map.items():
                 if spans:
                     line_spans_map[idx] = spans
+
+            # Fast (~6 ms) local ONNX cyberbullying / toxic speech shield
+            if self.toxicity_detector.enabled:
+                tox_indices = [
+                    idx
+                    for idx, ln in enumerate(lines)
+                    if idx not in line_spans_map
+                    and len(ln.text.strip()) >= 4
+                    and not self.custom_policy.is_allowed(ln.text, ln.text)
+                ]
+                if tox_indices:
+                    uncached_tox_idx: list[int] = []
+                    uncached_tox_texts: list[str] = []
+                    with self._semantic_cache_lock:
+                        for idx in tox_indices:
+                            cached = self.toxicity_cache.get(lines[idx].normalized_text)
+                            if cached is not None and cached[0] >= ts:
+                                if cached[1]:
+                                    line_spans_map[idx] = cached[1]
+                            else:
+                                uncached_tox_idx.append(idx)
+                                uncached_tox_texts.append(lines[idx].text)
+                    if uncached_tox_texts:
+                        tox_preds = self.toxicity_detector.score_lines(
+                            uncached_tox_texts,
+                            block_on_load=allow_semantic_inference and self.semantic_block_on_load,
+                        )
+                        model_ready = self.toxicity_detector.session is not None or not self.toxicity_detector.installed
+                        for idx, hit in zip(uncached_tox_idx, tox_preds):
+                            spans_found: list[DetectionSpan] = []
+                            if hit is not None:
+                                raw_t = lines[idx].text
+                                spans_found = [
+                                    DetectionSpan(
+                                        start=0,
+                                        end=len(raw_t),
+                                        category="ContentSafety",
+                                        rule_name=str(hit["badge"]),
+                                        source="toxicity_model",
+                                        confidence=float(hit["score"]),
+                                        matched_text=raw_t,
+                                        is_value_only=False,
+                                    )
+                                ]
+                                line_spans_map[idx] = spans_found
+                            if model_ready or hit is not None:
+                                with self._semantic_cache_lock:
+                                    self.toxicity_cache[lines[idx].normalized_text] = (
+                                        ts + SEMANTIC_CACHE_TTL_SECONDS,
+                                        spans_found,
+                                    )
 
             span_mode = self.precision_mode == PrecisionMode.SPAN
             regex_count = 0

@@ -65,6 +65,12 @@ CATEGORY_REGISTRY: dict[str, dict[str, Any]] = {
         "confidence_threshold": 0.70,
         "redaction_priority": 65,
     },
+    "ContentSafety": {
+        "label_name": "ContentSafety",
+        "detection_mode": "hybrid",
+        "confidence_threshold": 0.72,
+        "redaction_priority": 90,
+    },
 }
 
 PROFILES: dict[str, dict[str, Any]] = {
@@ -116,6 +122,24 @@ PROFILES: dict[str, dict[str, Any]] = {
         "value_only_redaction": True,
         "strict_checksums": False,
     },
+    "content_guard": {
+        "display_name": "Cyberbullying & Content Shield",
+        "categories": {
+            "Security": False,
+            "Financial": False,
+            "Identity": False,
+            "PII": False,
+            "Location": False,
+            "Business": False,
+            "Education": False,
+            "Numeric": False,
+            "Custom": True,
+            "ContentSafety": True,
+        },
+        "value_only_redaction": True,
+        "strict_checksums": True,
+        "enable_toxicity": True,
+    },
 }
 
 
@@ -135,6 +159,8 @@ def build_settings(profile: str = "developer") -> dict[str, Any]:
         "strict_checksums": bool(prof["strict_checksums"]),
         "enable_nlp": False,
         "nlp_backend": "auto",  # "auto" (prefers openai/privacy-filter ONNX, falls back to gliner2) | "openai_onnx" | "gliner2"
+        "enable_toxicity": bool(prof.get("enable_toxicity", False)),
+        "toxicity_threshold": 0.72,
         "motion_shield_enabled": True,
         "hide_notifications": True,
         "sensitive_app_shield_enabled": True,
@@ -170,6 +196,8 @@ def load_settings(path: str | Path | None = None, profile: str = "developer") ->
         "strict_checksums",
         "enable_nlp",
         "nlp_backend",
+        "enable_toxicity",
+        "toxicity_threshold",
         "motion_shield_enabled",
         "hide_notifications",
         "sensitive_app_shield_enabled",
