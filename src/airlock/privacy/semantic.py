@@ -89,6 +89,8 @@ def resolve_local_hf_snapshot(model_name: str = DEFAULT_GLINER2_MODEL) -> str | 
 class OptionalGLiNER2Detector:
     """Span-aware local GLiNER2 wrapper that loads offline-first and degrades gracefully."""
 
+    backend_name = "GLiNER2"
+
     def __init__(
         self,
         model_name: str = DEFAULT_GLINER2_MODEL,

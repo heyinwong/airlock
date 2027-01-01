@@ -15,6 +15,12 @@ from airlock.capture.base import (
     cgimage_to_gray_thumbnail,
     compute_boxes_motion_score,
 )
+from airlock.capture.window_tracker import (
+    DEFAULT_SENSITIVE_APPS,
+    WindowRecord,
+    compute_protected_window_regions,
+    list_onscreen_windows,
+)
 from airlock.input.typing_monitor import TypingActivityMonitor
 from airlock.ocr.apple_vision import AppleVisionOCR
 from airlock.overlay.renderer import OverlayState
@@ -58,6 +64,7 @@ class ShieldController:
         stale_lag_frames: int = 16,
         ignored_bundle_ids: set[str] | None = None,
         frontmost_app_provider: Callable[[], str | None] | None = None,
+        window_list_provider: Callable[[], list[WindowRecord]] | None = None,
     ) -> None:
         self.overlay = overlay
         self.capture = capture_backend or AdaptiveMacCapture()
@@ -78,6 +85,7 @@ class ShieldController:
         self.stale_lag_frames = stale_lag_frames
         self.ignored_bundle_ids: set[str] = set(ignored_bundle_ids or ())
         self._frontmost_app_provider = frontmost_app_provider
+        self._window_list_provider = window_list_provider
         self.curtain_top_inset: float = 0.0
 
         # User-togglable runtime flags
@@ -87,6 +95,15 @@ class ShieldController:
         # from slipping out from under stationary masks during the ~150ms OCR interval).
         self.motion_shield_enabled: bool = bool(
             self.privacy.settings.get("motion_shield_enabled", True)
+        )
+        self.hide_notifications: bool = bool(
+            self.privacy.settings.get("hide_notifications", True)
+        )
+        self.sensitive_app_shield_enabled: bool = bool(
+            self.privacy.settings.get("sensitive_app_shield_enabled", True)
+        )
+        self.sensitive_app_names: set[str] = set(
+            self.privacy.settings.get("sensitive_app_names", DEFAULT_SENSITIVE_APPS)
         )
         self.typing_shield_enabled: bool = False
         self.style: RedactionStyle = RedactionStyle(
@@ -555,6 +572,31 @@ class ShieldController:
         elif reason not in (ShieldReason.MOTION, ShieldReason.SYNC_LAG):
             self._last_rendered_boxes = []
 
+        # Sub-millisecond zero-OCR window & notification banner blackout (30 Hz)
+        window_blur_rects: list[tuple[Rect, str]] = []
+        if reason == ShieldReason.NONE and (
+            self.hide_notifications or self.sensitive_app_shield_enabled
+        ):
+            # Only query real macOS WindowServer when using a real capture backend or injected mock
+            if self._window_list_provider is not None:
+                win_list = self._window_list_provider()
+            elif self.capture.name in {"quartz_below_window", "screencapturekit"}:
+                win_list = list_onscreen_windows()
+            else:
+                win_list = []
+
+            if win_list:
+                exclude_ids = {int(getattr(self.overlay, "window_number", 0))}
+                window_blur_rects = compute_protected_window_regions(
+                    win_list,
+                    self.overlay.quartz_rect,
+                    hide_notifications=self.hide_notifications,
+                    sensitive_app_names=(
+                        self.sensitive_app_names if self.sensitive_app_shield_enabled else set()
+                    ),
+                    exclude_window_ids=exclude_ids,
+                )
+
         self._telemetry = FrameTelemetry(
             frame_id=self._frame_id,
             ocr_frame_id=ocr_fid,
@@ -562,7 +604,7 @@ class ShieldController:
             ocr_ms=ocr_ms,
             analysis_ms=analysis_ms,
             motion_score=motion_score,
-            active_box_count=len(boxes),
+            active_box_count=len(boxes) + len(window_blur_rects),
             line_count=line_count,
             shield_reason=reason,
             capture_backend=self.capture.name,
@@ -571,9 +613,10 @@ class ShieldController:
             error=ocr_error,
         )
 
-        # Pass below-window CGImage for MOSAIC boxes OR real-time frosted blur curtains
+        # Pass below-window CGImage for MOSAIC boxes, window blackout blur, OR live frosted curtains
         needs_src_img = self._latest_frame is not None and (
             self.style == RedactionStyle.MOSAIC
+            or bool(window_blur_rects)
             or reason
             in (
                 ShieldReason.MOTION,
@@ -589,6 +632,7 @@ class ShieldController:
         self.overlay.update_state(
             OverlayState(
                 boxes=[] if reason != ShieldReason.NONE else boxes,
+                window_blur_rects=[] if reason != ShieldReason.NONE else window_blur_rects,
                 style=self.style,
                 shield_reason=reason,
                 show_badges=self.show_badges,

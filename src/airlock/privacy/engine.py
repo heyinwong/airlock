@@ -12,9 +12,14 @@ from airlock.ocr.span_mapper import (
     release_line_candidates,
     resolve_span_boxes,
 )
+from airlock.privacy.openai_filter import (
+    OptionalOpenAIPrivacyFilter,
+    is_onnx_privacy_filter_installed,
+    resolve_local_openai_filter_snapshot,
+)
 from airlock.privacy.policy import CATEGORY_REGISTRY, build_settings, load_settings
 from airlock.privacy.rules import RuleSpec, build_builtin_rules, load_custom_rules
-from airlock.privacy.semantic import OptionalGLiNER2Detector
+from airlock.privacy.semantic import OptionalGLiNER2Detector, is_gliner2_installed
 from airlock.privacy.validators import mask_preview
 from airlock.types import DetectionSpan, OCRLine, PrecisionMode, RedactionBox
 
@@ -159,6 +164,7 @@ class PrivacyEngine:
         custom_rules_path: str | None = None,
         profile: str = "developer",
         use_semantic_model: bool | None = None,
+        semantic_backend: str | None = None,
         use_deterministic_rules: bool = True,
         semantic_threshold: float | None = None,
         semantic_min_interval_seconds: float = 1.2,
@@ -184,7 +190,8 @@ class PrivacyEngine:
             if use_semantic_model is not None
             else bool(self.settings.get("enable_nlp", False))
         )
-        self.semantic_detector = OptionalGLiNER2Detector(enabled=nlp_enabled)
+        backend_choice = semantic_backend or str(self.settings.get("nlp_backend", "auto"))
+        self.semantic_detector: Any = self._build_semantic_detector(backend_choice, nlp_enabled)
         self.last_semantic_batch_at = 0.0
         self.semantic_cache: dict[str, tuple[float, list[DetectionSpan]]] = {}
         self._semantic_cache_lock = threading.Lock()
@@ -238,6 +245,33 @@ class PrivacyEngine:
 
     def set_precision_mode(self, mode: PrecisionMode) -> None:
         self.settings["precision_mode"] = mode.value
+
+    @staticmethod
+    def _build_semantic_detector(backend: str, enabled: bool) -> Any:
+        choice = (backend or "auto").strip().lower()
+        if choice == "openai_onnx":
+            return OptionalOpenAIPrivacyFilter(enabled=enabled)
+        if choice == "gliner2":
+            return OptionalGLiNER2Detector(enabled=enabled)
+        # "auto": prefer lightweight ONNX openai/privacy-filter (50M active MoE, ~36ms, 0 FP)
+        if is_onnx_privacy_filter_installed() and (
+            resolve_local_openai_filter_snapshot() is not None or not is_gliner2_installed()
+        ):
+            return OptionalOpenAIPrivacyFilter(enabled=enabled)
+        if is_gliner2_installed():
+            return OptionalGLiNER2Detector(enabled=enabled)
+        return OptionalOpenAIPrivacyFilter(enabled=enabled)
+
+    def set_nlp_backend(self, backend: str) -> None:
+        enabled = bool(self.semantic_detector.enabled)
+        cb = getattr(self.semantic_detector, "on_ready", None)
+        self.settings["nlp_backend"] = backend
+        self.semantic_detector = self._build_semantic_detector(backend, enabled)
+        self.semantic_detector.on_ready = cb
+        with self._semantic_cache_lock:
+            self.semantic_cache.clear()
+        if enabled:
+            self.semantic_detector.preload_async()
 
     def set_nlp_enabled(self, enabled: bool) -> None:
         self.settings["enable_nlp"] = bool(enabled)
@@ -357,7 +391,7 @@ class PrivacyEngine:
                     start=int(s),
                     end=int(e),
                     category=cat,
-                    rule_name=f"NLP:{cat.upper()}",
+                    rule_name=str(ent.get("badge") or f"NLP:{cat.upper()}"),
                     source="semantic_model",
                     confidence=score,
                     matched_text=matched_slice,

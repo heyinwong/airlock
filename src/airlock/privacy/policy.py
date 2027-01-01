@@ -7,6 +7,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+from airlock.capture.window_tracker import DEFAULT_AUTOTRIGGER_BUNDLES, DEFAULT_SENSITIVE_APPS
 from airlock.types import PrecisionMode, RedactionStyle
 
 CATEGORY_REGISTRY: dict[str, dict[str, Any]] = {
@@ -133,7 +134,13 @@ def build_settings(profile: str = "developer") -> dict[str, Any]:
         "value_only_redaction": bool(prof["value_only_redaction"]),
         "strict_checksums": bool(prof["strict_checksums"]),
         "enable_nlp": False,
+        "nlp_backend": "auto",  # "auto" (prefers openai/privacy-filter ONNX, falls back to gliner2) | "openai_onnx" | "gliner2"
         "motion_shield_enabled": True,
+        "hide_notifications": True,
+        "sensitive_app_shield_enabled": True,
+        "sensitive_app_names": list(DEFAULT_SENSITIVE_APPS),
+        "auto_trigger_enabled": True,
+        "auto_trigger_bundle_ids": list(DEFAULT_AUTOTRIGGER_BUNDLES),
         "show_badges": True,
         "show_hud": True,
         "ignored_bundle_ids": [],
@@ -162,7 +169,13 @@ def load_settings(path: str | Path | None = None, profile: str = "developer") ->
         "value_only_redaction",
         "strict_checksums",
         "enable_nlp",
+        "nlp_backend",
         "motion_shield_enabled",
+        "hide_notifications",
+        "sensitive_app_shield_enabled",
+        "sensitive_app_names",
+        "auto_trigger_enabled",
+        "auto_trigger_bundle_ids",
         "show_badges",
         "show_hud",
         "ignored_bundle_ids",

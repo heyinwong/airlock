@@ -1,11 +1,14 @@
 """Build standalone macOS Airlock.app bundle and drag-to-Applications DMG installer.
 
 Usage:
-    # Light standalone build (~20 MB DMG, zero PyTorch):
+    # Light standalone build (~21 MB DMG, Apple Vision + deterministic rules):
     uv run --with pyinstaller python packaging/build_app.py
 
-    # Full local build with built-in GLiNER2 semantic NLP runtime:
-    uv run --extra nlp --with pyinstaller python packaging/build_app.py --with-nlp
+    # Recommended ONNX build (~45 MB DMG, adds openai/privacy-filter 50M MoE with ZERO PyTorch):
+    uv run --extra onnx --with pyinstaller python packaging/build_app.py --with-onnx
+
+    # Full build (bundles both openai/privacy-filter ONNX and GLiNER2 PyTorch):
+    uv run --extra onnx --extra nlp --with pyinstaller python packaging/build_app.py --with-nlp
 """
 
 from __future__ import annotations
@@ -29,31 +32,56 @@ from airlock import __version__
 
 
 def generate_app_icon_icns(output_icns: Path) -> Path:
-    """Render a crisp macOS squircle Airlock icon and compile it to .icns via iconutil."""
+    """Render an anodized graphite & glass macOS squircle icon grounded in DESIGN.md."""
     size = 1024
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
 
-    # Dark obsidian macOS rounded-square base
-    pad = 84
+    # Anodized matte graphite macOS rounded-square base (no cyber neon rings)
+    pad = 88
     d.rounded_rectangle(
         [pad, pad, size - pad, size - pad],
-        radius=205,
-        fill=(11, 16, 30, 255),
-        outline=(56, 189, 248, 220),
-        width=16,
+        radius=206,
+        fill=(28, 32, 39, 255),
+        outline=(74, 82, 95, 255),
+        width=10,
+    )
+    # Subtle top anodized highlight bevel
+    d.rounded_rectangle(
+        [pad + 18, pad + 18, size - pad - 18, size - pad - 18],
+        radius=190,
+        fill=(34, 39, 48, 255),
+        outline=(54, 61, 73, 255),
+        width=4,
     )
 
-    # Inner glowing airlock aperture rings
-    cx, cy = size // 2, size // 2
-    d.ellipse([cx - 295, cy - 295, cx + 295, cy + 295], fill=(15, 23, 42, 255), outline=(52, 211, 153, 240), width=22)
-    d.ellipse([cx - 210, cy - 210, cx + 210, cy + 210], fill=(8, 12, 22, 255), outline=(56, 189, 248, 200), width=12)
+    # Clean document/window silhouette behind an anodized shutter bar
+    win_l, win_t, win_r, win_b = 228, 248, 796, 776
+    d.rounded_rectangle(
+        [win_l, win_t, win_r, win_b],
+        radius=52,
+        fill=(244, 246, 249, 255),
+        outline=(198, 204, 214, 255),
+        width=6,
+    )
+    # Subtle abstract text rows (upper & lower readable lines)
+    d.rounded_rectangle([294, 336, 560, 376], radius=18, fill=(182, 190, 202, 255))
+    d.rounded_rectangle([294, 646, 650, 686], radius=18, fill=(182, 190, 202, 255))
+    d.rounded_rectangle([294, 578, 490, 614], radius=16, fill=(205, 211, 220, 255))
 
-    # Stylized shield-gate aperture bars (left/right interlocking airlock doors + glowing slit)
-    d.rounded_rectangle([cx - 140, cy - 110, cx - 18, cy + 110], radius=24, fill=(30, 41, 59, 255), outline=(56, 189, 248, 230), width=8)
-    d.rounded_rectangle([cx + 18, cy - 110, cx + 140, cy + 110], radius=24, fill=(30, 41, 59, 255), outline=(52, 211, 153, 230), width=8)
-    # Center glowing emerald lock bar
-    d.rounded_rectangle([cx - 10, cy - 128, cx + 10, cy + 128], radius=10, fill=(52, 211, 153, 255))
+    # Signature Airlock optical redaction bar cutting cleanly across the middle line
+    bar_t, bar_b = 434, 542
+    d.rounded_rectangle(
+        [182, bar_t, 842, bar_b],
+        radius=34,
+        fill=(20, 24, 32, 255),
+        outline=(118, 128, 144, 255),
+        width=8,
+    )
+    # Precision emerald status indicator pip on the left edge of the shutter bar
+    d.rounded_rectangle([216, bar_t + 24, 234, bar_b - 24], radius=9, fill=(46, 174, 118, 255))
+    # Subtle horizontal glass sheen line inside shutter bar
+    d.rounded_rectangle([272, bar_t + 46, 780, bar_t + 62], radius=8, fill=(56, 64, 78, 255))
 
     with tempfile.TemporaryDirectory() as tmp:
         iconset = Path(tmp) / "Airlock.iconset"
@@ -83,7 +111,7 @@ def patch_info_plist(app_path: Path) -> None:
             "CFBundleIdentifier": "dev.heyinwong.airlock",
             "CFBundleVersion": __version__,
             "CFBundleShortVersionString": __version__,
-            "LSUIElement": False,  # Shows in Dock + Menu Bar + opens Control Panel on click
+            "LSUIElement": False,
             "LSMinimumSystemVersion": "13.0",
             "NSHighResolutionCapable": True,
             "NSScreenCaptureUsageDescription": (
@@ -99,11 +127,14 @@ def patch_info_plist(app_path: Path) -> None:
 
 def build_app_and_dmg(
     *,
+    with_onnx: bool = False,
     with_nlp: bool = False,
     sign_identity: str = "-",
     create_dmg: bool = True,
 ) -> tuple[Path, Path | None]:
-    build_dir = REPO_ROOT / "build" / ("pyinstaller-nlp" if with_nlp else "pyinstaller")
+    bundle_onnx = with_onnx or with_nlp
+    tag = "pyinstaller-nlp" if with_nlp else ("pyinstaller-onnx" if with_onnx else "pyinstaller")
+    build_dir = REPO_ROOT / "build" / tag
     dist_dir = REPO_ROOT / "dist"
     shutil.rmtree(build_dir, ignore_errors=True)
     shutil.rmtree(dist_dir / "Airlock.app", ignore_errors=True)
@@ -122,11 +153,12 @@ def build_app_and_dmg(
         "IPython",
         "pytest",
         "pip",
-        "onnxruntime",
         "tensorflow",
         "flax",
         "jax",
     ]
+    if not bundle_onnx:
+        excludes.extend(["onnxruntime", "tokenizers", "huggingface_hub"])
     if not with_nlp:
         excludes.extend(
             [
@@ -178,26 +210,36 @@ def build_app_and_dmg(
     ):
         cmd.extend(["--hidden-import", hidden])
 
+    if bundle_onnx:
+        for pkg in ("onnxruntime", "tokenizers"):
+            cmd.extend(["--collect-all", pkg])
+        for meta_pkg in (
+            "onnxruntime",
+            "tokenizers",
+            "huggingface-hub",
+            "numpy",
+            "packaging",
+            "requests",
+            "certifi",
+            "filelock",
+            "tqdm",
+            "pyyaml",
+        ):
+            cmd.extend(["--copy-metadata", meta_pkg])
+        for hidden_onnx in ("onnxruntime", "tokenizers", "huggingface_hub"):
+            cmd.extend(["--hidden-import", hidden_onnx])
+
     if with_nlp:
-        for pkg in ("gliner2", "tokenizers", "safetensors", "kernels"):
+        for pkg in ("gliner2", "safetensors", "kernels"):
             cmd.extend(["--collect-all", pkg])
         for meta_pkg in (
             "torch",
             "transformers",
             "gliner2",
-            "huggingface-hub",
             "hf-xet",
             "kernels",
-            "tokenizers",
             "safetensors",
             "regex",
-            "tqdm",
-            "requests",
-            "certifi",
-            "filelock",
-            "packaging",
-            "pyyaml",
-            "numpy",
             "pydantic",
         ):
             cmd.extend(["--copy-metadata", meta_pkg])
@@ -209,13 +251,16 @@ def build_app_and_dmg(
             "transformers.models.deberta_v2.tokenization_deberta_v2",
             "transformers.models.deberta_v2.tokenization_deberta_v2_fast",
             "transformers.models.deberta_v2.configuration_deberta_v2",
-            "huggingface_hub",
             "regex",
         ):
             cmd.extend(["--hidden-import", hidden_nlp])
 
     cmd.append(str(REPO_ROOT / "packaging" / "app_entry.py"))
-    mode_lbl = "FULL (+GLiNER2 NLP)" if with_nlp else "LIGHT (Core Apple Vision)"
+    mode_lbl = (
+        "FULL (+ONNX & GLiNER2)"
+        if with_nlp
+        else ("ONNX (+openai/privacy-filter)" if with_onnx else "LIGHT (Core Apple Vision)")
+    )
     print(f"Running PyInstaller [{mode_lbl}]...")
     subprocess.run(cmd, check=True)
 
@@ -231,18 +276,17 @@ def build_app_and_dmg(
         check=True,
     )
 
-    # Smoke-test the standalone binary inside Airlock.app
     bin_path = app_path / "Contents" / "MacOS" / "Airlock"
     print("Smoke-testing standalone Airlock.app binary...")
     subprocess.run([str(bin_path), "--check-permissions"], check=True)
     test_cmd = [str(bin_path), "--self-test"]
-    if with_nlp:
-        test_cmd.append("--nlp")
+    if bundle_onnx:
+        test_cmd.extend(["--nlp", "--nlp-backend", "openai_onnx"])
     subprocess.run(test_cmd, check=True)
 
     dmg_path: Path | None = None
     if create_dmg:
-        suffix = "-nlp-arm64" if with_nlp else "-arm64"
+        suffix = "-full-arm64" if with_nlp else ("-onnx-arm64" if with_onnx else "-arm64")
         dmg_path = dist_dir / f"Airlock-{__version__}{suffix}.dmg"
         if dmg_path.exists():
             dmg_path.unlink()
@@ -282,9 +326,14 @@ def build_app_and_dmg(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build standalone Airlock.app and DMG installer.")
     parser.add_argument(
+        "--with-onnx",
+        action="store_true",
+        help="Bundle lightweight onnxruntime + tokenizers for local openai/privacy-filter (no PyTorch).",
+    )
+    parser.add_argument(
         "--with-nlp",
         action="store_true",
-        help="Bundle local GLiNER2 + PyTorch runtime inside Airlock.app for one-click NLP toggle.",
+        help="Bundle both openai/privacy-filter ONNX and GLiNER2 PyTorch runtimes.",
     )
     parser.add_argument(
         "--sign-identity",
@@ -298,6 +347,7 @@ def main() -> int:
     )
     args = parser.parse_args()
     build_app_and_dmg(
+        with_onnx=args.with_onnx,
         with_nlp=args.with_nlp,
         sign_identity=args.sign_identity,
         create_dmg=not args.no_dmg,
